@@ -1,5 +1,7 @@
 #pragma once
 #include "display/display.h"
+#include <array>
+#include <ctime>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -18,6 +20,10 @@ private:
     lv_obj_t* body_ = nullptr;
     lv_obj_t* hint_ = nullptr;
     lv_obj_t* clock_ = nullptr;
+    lv_obj_t* calendar_ = nullptr;
+    std::array<lv_obj_t*,42> dates_{};
+    int calendar_day_ = -1;
+    void UpdateCalendar(const tm& date);
     std::mutex mutex_;
     Page page_ = Page::Home;
     uint32_t page_tick_ = 0;

@@ -212,9 +212,48 @@ void Desktop::Start(Display* display){
         hint_=label(panel_,10,209,226,29,0xa8c9b8,&font_puhui_20_4);
         clock_=label(panel_,0,45,240,67,0xf7f5da,&lv_font_montserrat_48);
         lv_obj_set_style_text_align(clock_,LV_TEXT_ALIGN_CENTER,0);
+        calendar_ = lv_obj_create(panel_);
+        lv_obj_remove_style_all(calendar_);
+        lv_obj_set_pos(calendar_, 4, 44);
+        lv_obj_set_size(calendar_, 232, 161);
+        lv_obj_remove_flag(calendar_, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(calendar_, LV_OBJ_FLAG_HIDDEN);
+        const char* weekdays[] = {"一","二","三","四","五","六","日"};
+        for (int col = 0; col < 7; ++col) {
+            auto day = label(calendar_, col*33, 0, 31, 24, 0xa8c9b8, &font_puhui_20_4);
+            lv_label_set_text(day, weekdays[col]);
+            lv_obj_set_style_text_align(day, LV_TEXT_ALIGN_CENTER, 0);
+        }
+        for (size_t i = 0; i < dates_.size(); ++i) {
+            auto day = label(calendar_, (i%7)*33+2, 26+(i/7)*22, 27, 21, 0xf7f5da, &lv_font_montserrat_14);
+            lv_obj_set_style_text_align(day, LV_TEXT_ALIGN_CENTER, 0);
+            lv_obj_set_style_pad_top(day, 2, 0);
+            lv_obj_set_style_radius(day, 7, 0);
+            lv_obj_set_style_bg_color(day, lv_color_hex(0xe4bc78), 0);
+            dates_[i] = day;
+        }
         lv_timer_create([](lv_timer_t* t){static_cast<Desktop*>(lv_timer_get_user_data(t))->Tick();},200,this);
     }
     xTaskCreate([](void* arg){static_cast<Desktop*>(arg)->Poll();},"desk-net",8192,this,2,nullptr);
+}
+void Desktop::UpdateCalendar(const tm& date) {
+    const int key = date.tm_year * 366 + date.tm_yday;
+    if (calendar_day_ == key) return;
+    calendar_day_ = key;
+    const int first = ((date.tm_wday - (date.tm_mday-1)%7 + 13) % 7);
+    tm end = date;
+    ++end.tm_mon;
+    end.tm_mday = 0;
+    mktime(&end);
+    for (size_t i = 0; i < dates_.size(); ++i) {
+        const int day = static_cast<int>(i) - first + 1;
+        const bool today = day == date.tm_mday;
+        auto cell = dates_[i];
+        const std::string number = day >= 1 && day <= end.tm_mday ? std::to_string(day) : "";
+        lv_label_set_text(cell, number.c_str());
+        lv_obj_set_style_text_color(cell, lv_color_hex(today ? 0x102825 : 0xf7f5da), 0);
+        lv_obj_set_style_bg_opa(cell, today ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    }
 }
 void Desktop::Tick(){
     if(Application::GetInstance().GetDeviceState()!=kDeviceStateIdle){
@@ -232,15 +271,8 @@ void Desktop::Tick(){
     if(month){
         head="月历";hint="双击音量＋返回";
         if(synced){
-            snprintf(buf,sizeof(buf),"%d 年 %d 月",local.tm_year+1900,local.tm_mon+1);title=buf;
-            tm first=local;first.tm_mday=1;mktime(&first);
-            tm last=first;++last.tm_mon;last.tm_mday=0;mktime(&last);
-            body="Mo Tu We Th Fr Sa Su\n";int col=(first.tm_wday+6)%7;
-            body.append(col*3,' ');
-            for(int d=1;d<=last.tm_mday;++d){
-                snprintf(buf,sizeof(buf),"%2d",d);body+=buf;
-                if(++col==7){body+='\n';col=0;}else body+=' ';
-            }
+            snprintf(buf,sizeof(buf),"%d 年 %d 月",local.tm_year+1900,local.tm_mon+1);head=buf;
+            UpdateCalendar(local);
             snprintf(buf,sizeof(buf),"今天 %d 月 %d 日",local.tm_mon+1,local.tm_mday);hint=buf;
         }else title="等待校时";
     }else if(page_==Page::List){
@@ -257,8 +289,10 @@ void Desktop::Tick(){
         const auto& m=alert?pending_.front():snapshot_.at(Selected());
         snprintf(buf,sizeof(buf),"%s  %s %u",hm,alert?"待确认":"消息",(unsigned)(alert?pending_.size():Selected()+1));head=buf;
         title=wrap(m.title,10)[0];const auto lines=wrap(m.text,10);
-        size_t start=(elapsed/5000%((lines.size()+3)/4))*4;
-        for(size_t i=start;i<std::min(start+4,lines.size());++i){if(i>start)body+='\n';body+=lines[i];}
+        const size_t rows = alert && pending_.size()>1 ? 3 : 4;
+        size_t start=(elapsed/5000%((lines.size()+rows-1)/rows))*rows;
+        for(size_t i=start;i<std::min(start+rows,lines.size());++i){if(i>start)body+='\n';body+=lines[i];}
+        if (alert && pending_.size()>1) body+="\n下一条 "+wrap(pending_[1].title,7)[0];
         hint=alert?"BOOT 确认当前提醒":"BOOT 返回列表";
     }else{
         const char* days[]={"日","一","二","三","四","五","六"};
@@ -270,6 +304,8 @@ void Desktop::Tick(){
     lv_obj_remove_flag(panel_,LV_OBJ_FLAG_HIDDEN);
     if(render==last_render_)return;
     last_render_=std::move(render);
+    if(month && synced) lv_obj_remove_flag(calendar_,LV_OBJ_FLAG_HIDDEN);
+    else lv_obj_add_flag(calendar_,LV_OBJ_FLAG_HIDDEN);
     lv_obj_set_y(body_,clock.empty()?(month?68:74):126);
     lv_obj_set_height(body_,month?139:130);
     lv_obj_set_style_text_font(body_,month?&lv_font_montserrat_14:&font_puhui_20_4,0);
