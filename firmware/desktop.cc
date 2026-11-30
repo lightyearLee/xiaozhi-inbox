@@ -1,0 +1,278 @@
+#include "desktop.h"
+#include "application.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <ctime>
+#include <memory>
+#include <cstring>
+#include <cstdlib>
+#include <esp_crt_bundle.h>
+#include <esp_http_client.h>
+#include <esp_wifi.h>
+#include <esp_log.h>
+#include <nvs_flash.h>
+#include <cJSON.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+LV_FONT_DECLARE(font_puhui_20_4);
+namespace {
+const char* feed_url = "https://api.github.com/repos/lightyearLee/xiaozhi-inbox/contents/xiaozhi/message.json?ref=main";
+const char* sky_url = "https://api.open-meteo.com/v1/forecast?latitude=39.92&longitude=116.44&current=temperature_2m,weather_code&daily=temperature_2m_min,temperature_2m_max&timezone=Asia%2FShanghai&forecast_days=1";
+using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
+Json parse(const std::string& s) { return Json(cJSON_ParseWithOpts(s.c_str(), nullptr, true), cJSON_Delete); }
+const cJSON* field(const cJSON* obj,const char* key) { return cJSON_GetObjectItemCaseSensitive(obj,key); }
+std::string stringValue(const cJSON* v) { return cJSON_IsString(v) ? v->valuestring : ""; }
+bool contains(const std::vector<DeskMessage>& v,const std::string& id) {
+    return std::any_of(v.begin(),v.end(),[&](const DeskMessage& m){return m.id==id;});
+}
+bool unpack(const cJSON* array, std::vector<DeskMessage>& out) {
+    if (!cJSON_IsArray(array)) return false;
+    const cJSON* item;
+    cJSON_ArrayForEach(item,array) {
+        DeskMessage m{stringValue(field(item,"id")),stringValue(field(item,"title")),stringValue(field(item,"text"))};
+        if (m.id.empty() || m.id.size()>128 || m.text.empty() || m.text.size()>640 ||
+            m.title.size()>80 || contains(out,m.id)) return false;
+        if (m.title.empty()) m.title="消息提醒";
+        out.push_back(std::move(m));
+    }
+    return true;
+}
+void pack(cJSON* obj,const char* name,const std::vector<DeskMessage>& v) {
+    auto a=cJSON_AddArrayToObject(obj,name);
+    for (const auto& m:v) {
+        auto row=cJSON_CreateObject(); cJSON_AddItemToArray(a,row);
+        cJSON_AddStringToObject(row,"id",m.id.c_str()); cJSON_AddStringToObject(row,"title",m.title.c_str());
+        cJSON_AddStringToObject(row,"text",m.text.c_str());
+    }
+}
+bool get(const char* url,bool feed,std::string& out) {
+    esp_http_client_config_t cfg{};
+    cfg.url=url; cfg.timeout_ms=8000; cfg.crt_bundle_attach=esp_crt_bundle_attach;
+    cfg.user_agent="CoolKit-Desktop/1"; cfg.buffer_size=2048;
+    cfg.event_handler=[](esp_http_client_event_t* e) -> esp_err_t {
+        if (e->event_id==HTTP_EVENT_ON_DATA) {
+            auto& body=*static_cast<std::string*>(e->user_data);
+            if (body.size()<=65536) body.append(static_cast<const char*>(e->data),e->data_len);
+        }
+        return ESP_OK;
+    };
+    cfg.user_data=&out;
+    auto h=esp_http_client_init(&cfg);
+    if (!h) return false;
+    if(feed) esp_http_client_set_header(h,"Accept","application/vnd.github.raw+json");
+    const auto err=esp_http_client_perform(h);
+    const int status=esp_http_client_get_status_code(h);
+    esp_http_client_cleanup(h);
+    if (err!=ESP_OK || status!=200 || out.size()>65536) {
+        ESP_LOGW("Desktop","%s fetch failed: %s HTTP %d",feed?"Inbox":"Weather",esp_err_to_name(err),status);
+        return false;
+    }
+    return true;
+}
+const char* sky(int c) {
+    if(c==0)return "晴";
+    if(c<=2)return "少云";
+    if(c==3)return "阴";
+    if(c==45||c==48)return "雾";
+    if(c>=95)return "雷雨";
+    if((c>=71&&c<=77)||c==85||c==86)return "雪";
+    return "雨";
+}
+std::vector<std::string> wrap(const std::string& s,size_t cols) {
+    std::vector<std::string> lines(1);
+    size_t count=0;
+    for(size_t i=0;i<s.size();) {
+        unsigned char ch=s[i];
+        size_t bytes=ch<128?1:ch<224?2:ch<240?3:4;
+        if(ch=='\n'){lines.emplace_back();count=0;++i;continue;}
+        if(count==cols){lines.emplace_back();count=0;}
+        lines.back().append(s,i,bytes);i+=bytes;++count;
+    }
+    return lines;
+}
+lv_obj_t* label(lv_obj_t* parent,int x,int y,int w,int h,int color,const lv_font_t* font) {
+    auto l=lv_label_create(parent);lv_obj_set_pos(l,x,y);lv_obj_set_size(l,w,h);
+    lv_obj_set_style_text_font(l,font,0);lv_obj_set_style_text_color(l,lv_color_hex(color),0);
+    lv_label_set_long_mode(l,LV_LABEL_LONG_CLIP);lv_label_set_text(l,"");return l;
+}
+}
+void Desktop::Save() {
+    if(!storage_)return;
+    Json j(cJSON_CreateObject(),cJSON_Delete);pack(j.get(),"current",snapshot_);pack(j.get(),"pending",pending_);
+    auto a=cJSON_AddArrayToObject(j.get(),"seen");
+    for(const auto& id:acknowledged_)cJSON_AddItemToArray(a,cJSON_CreateString(id.c_str()));
+    std::unique_ptr<char,decltype(&cJSON_free)> data(cJSON_PrintUnformatted(j.get()),cJSON_free);
+    nvs_handle_t h;
+    if(data && nvs_open_from_partition("deskstore","inbox",NVS_READWRITE,&h)==ESP_OK){
+        auto err=nvs_set_blob(h,"state",data.get(),strlen(data.get())+1);
+        if(err==ESP_OK)err=nvs_commit(h);
+        nvs_close(h);
+        if(err!=ESP_OK)ESP_LOGW("Desktop","Inbox persistence: %s",esp_err_to_name(err));
+    }
+}
+void Desktop::Restore(){
+    storage_=nvs_flash_init_partition("deskstore")==ESP_OK;
+    nvs_handle_t h;
+    if(!storage_||nvs_open_from_partition("deskstore","inbox",NVS_READONLY,&h)!=ESP_OK)return;
+    size_t size=0;std::string raw;
+    if(nvs_get_blob(h,"state",nullptr,&size)==ESP_OK && size && size<1024*1024){
+        raw.resize(size);
+        if(nvs_get_blob(h,"state",raw.data(),&size)!=ESP_OK)raw.clear();
+    }
+    nvs_close(h);auto j=parse(raw);
+    if(!j)return;
+    std::vector<DeskMessage> current,queued;
+    if(!unpack(field(j.get(),"current"),current)||!unpack(field(j.get(),"pending"),queued))return;
+    snapshot_.swap(current);pending_.swap(queued);have_snapshot_=true;
+    const cJSON* id;
+    cJSON_ArrayForEach(id,field(j.get(),"seen"))if(cJSON_IsString(id))acknowledged_.emplace_back(id->valuestring);
+}
+bool Desktop::Merge(const std::string& raw){
+    auto j=parse(raw);if(!j)return false;
+    auto ver=field(j.get(),"version");auto arr=field(j.get(),"messages");
+    std::vector<DeskMessage> incoming;
+    if(!cJSON_IsNumber(ver)||ver->valuedouble!=1||cJSON_GetArraySize(arr)>20||!unpack(arr,incoming))return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto equal=[](const DeskMessage& a,const DeskMessage& b){return a.id==b.id && a.text==b.text && a.title==b.title;};
+    if(have_snapshot_ && std::equal(incoming.begin(),incoming.end(),snapshot_.begin(),snapshot_.end(),equal))return true;
+    for(const auto& m:incoming){
+        auto q=std::find_if(pending_.begin(),pending_.end(),[&](const DeskMessage& x){return x.id==m.id;});
+        if(q!=pending_.end())*q=m;
+        else if(!contains(snapshot_,m.id) && std::find(acknowledged_.begin(),acknowledged_.end(),m.id)==acknowledged_.end())pending_.push_back(m);
+    }
+    snapshot_.swap(incoming);have_snapshot_=true;
+    if(!contains(snapshot_,selection_)){
+        selection_=snapshot_.empty()?"":snapshot_.front().id;
+        if(page_==Page::Detail)page_=Page::List;
+    }
+    Save();return true;
+}
+void Desktop::Poll(){
+    int64_t inboxAt=0,skyAt=0;
+    for(;;){
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        wifi_ap_record_t ap{};
+        if(esp_wifi_sta_get_ap_info(&ap)!=ESP_OK || Application::GetInstance().GetDeviceState()!=kDeviceStateIdle)continue;
+        auto now=esp_timer_get_time()/1000000;
+        if(now>=inboxAt){
+            std::string raw;bool ok=get(feed_url,true,raw) && Merge(raw);
+            inboxAt=now+(ok?120:240);
+        }
+        if(now>=skyAt){
+            skyAt=now+120;std::string raw;if(!get(sky_url,false,raw))continue;
+            auto j=parse(raw);auto curr=field(j.get(),"current"),daily=field(j.get(),"daily");
+            auto temp=field(curr,"temperature_2m"),code=field(curr,"weather_code");
+            auto lo=cJSON_GetArrayItem(field(daily,"temperature_2m_min"),0),hi=cJSON_GetArrayItem(field(daily,"temperature_2m_max"),0);
+            if(!cJSON_IsNumber(temp)||!cJSON_IsNumber(code)||!cJSON_IsNumber(lo)||!cJSON_IsNumber(hi))continue;
+            std::lock_guard<std::mutex> lock(mutex_);char buf[96];
+            snprintf(buf,sizeof(buf),"%s  %ld°C",sky(code->valueint),lround(temp->valuedouble));weather_=buf;
+            auto stamp=stringValue(field(curr,"time"));
+            snprintf(buf,sizeof(buf),"%ld ~ %ld°C   %s",lround(lo->valuedouble),lround(hi->valuedouble),stamp.size()>=16?stamp.substr(11,5).c_str():"");
+            weather_range_=buf;skyAt=now+900;
+        }
+    }
+}
+size_t Desktop::Selected() const{
+    for(size_t i=0;i<snapshot_.size();++i)if(snapshot_[i].id==selection_)return i;
+    return 0;
+}
+bool Desktop::Press(DeskKey key){
+    if(Application::GetInstance().GetDeviceState()!=kDeviceStateIdle)return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    bool list=page_==Page::List||page_==Page::Detail;
+    if(key==DeskKey::Calendar)page_=page_==Page::Month?Page::Home:Page::Month;
+    else if(key==DeskKey::List)page_=list?Page::Home:Page::List;
+    else if(key==DeskKey::Boot && list){
+        page_=page_==Page::Detail?Page::List:snapshot_.empty()?Page::Home:Page::Detail;
+    }else if(key==DeskKey::Boot && page_==Page::Home && !pending_.empty()){
+        acknowledged_.push_back(pending_.front().id);
+        if(acknowledged_.size()>100)acknowledged_.erase(acknowledged_.begin());
+        pending_.erase(pending_.begin());Save();
+    }else if(list && (key==DeskKey::Prev||key==DeskKey::Next)){
+        if(!snapshot_.empty()){
+            const size_t n=snapshot_.size(),offset=key==DeskKey::Next?1:n-1;
+            selection_=snapshot_[(Selected()+offset)%n].id;
+        }
+    }else return false;
+    page_tick_=lv_tick_get();return true;
+}
+void Desktop::Start(Display* display){
+    display_=display;Restore();setenv("TZ","CST-8",1);tzset();
+    {
+        DisplayLockGuard guard(display_);
+        panel_=lv_obj_create(lv_screen_active());lv_obj_remove_style_all(panel_);
+        lv_obj_set_size(panel_,240,240);lv_obj_set_style_bg_color(panel_,lv_color_hex(0x102825),0);
+        lv_obj_set_style_bg_opa(panel_,LV_OPA_COVER,0);lv_obj_remove_flag(panel_,LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(panel_,LV_OBJ_FLAG_HIDDEN);
+        header_=label(panel_,10,6,224,26,0xa8c9b8,&font_puhui_20_4);
+        title_=label(panel_,10,39,222,28,0xe4bc78,&font_puhui_20_4);
+        body_=label(panel_,10,74,220,130,0xf7f5da,&font_puhui_20_4);
+        hint_=label(panel_,10,209,226,29,0xa8c9b8,&font_puhui_20_4);
+        clock_=label(panel_,0,45,240,67,0xf7f5da,&lv_font_montserrat_48);
+        lv_obj_set_style_text_align(clock_,LV_TEXT_ALIGN_CENTER,0);
+        lv_timer_create([](lv_timer_t* t){static_cast<Desktop*>(lv_timer_get_user_data(t))->Tick();},200,this);
+    }
+    xTaskCreate([](void* arg){static_cast<Desktop*>(arg)->Poll();},"desk-net",8192,this,2,nullptr);
+}
+void Desktop::Tick(){
+    if(Application::GetInstance().GetDeviceState()!=kDeviceStateIdle){
+        lv_obj_add_flag(panel_,LV_OBJ_FLAG_HIDDEN);return;
+    }
+    std::unique_lock<std::mutex> lock(mutex_,std::try_to_lock);
+    if(!lock.owns_lock())return;
+    const uint32_t elapsed=lv_tick_elaps(page_tick_);
+    if(page_==Page::Month && elapsed>=20000)page_=Page::Home;
+    std::string head,title,body,hint,clock;
+    time_t now=time(nullptr);tm local{};localtime_r(&now,&local);bool synced=local.tm_year>=125;
+    char buf[160],hm[8]="--:--";if(synced)strftime(hm,sizeof(hm),"%H:%M",&local);
+    bool alert=page_==Page::Home && !pending_.empty();
+    bool month=page_==Page::Month;
+    if(month){
+        head="月历";hint="双击音量＋返回";
+        if(synced){
+            snprintf(buf,sizeof(buf),"%d 年 %d 月",local.tm_year+1900,local.tm_mon+1);title=buf;
+            tm first=local;first.tm_mday=1;mktime(&first);
+            tm last=first;++last.tm_mon;last.tm_mday=0;mktime(&last);
+            body="Mo Tu We Th Fr Sa Su\n";int col=(first.tm_wday+6)%7;
+            body.append(col*3,' ');
+            for(int d=1;d<=last.tm_mday;++d){
+                snprintf(buf,sizeof(buf),"%2d",d);body+=buf;
+                if(++col==7){body+='\n';col=0;}else body+=' ';
+            }
+            snprintf(buf,sizeof(buf),"今天 %d 月 %d 日",local.tm_mon+1,local.tm_mday);hint=buf;
+        }else title="等待校时";
+    }else if(page_==Page::List){
+        snprintf(buf,sizeof(buf),"消息列表   %u 条",(unsigned)snapshot_.size());head=buf;
+        if(snapshot_.empty())body=have_snapshot_?"当前没有消息":"等待同步";
+        else{
+            size_t i=Selected();title=wrap(snapshot_[i].title,10)[0];
+            size_t start=i/3*3;
+            for(size_t r=start;r<std::min(start+3,snapshot_.size());++r)
+                body+=(r==i?"> ":"  ")+wrap(snapshot_[r].text,9)[0]+"\n";
+        }
+        hint="＋／－选择  BOOT查看";
+    }else if(alert||page_==Page::Detail){
+        const auto& m=alert?pending_.front():snapshot_.at(Selected());
+        snprintf(buf,sizeof(buf),"%s  %s %u",hm,alert?"待确认":"消息",(unsigned)(alert?pending_.size():Selected()+1));head=buf;
+        title=wrap(m.title,10)[0];const auto lines=wrap(m.text,10);
+        size_t start=(elapsed/5000%((lines.size()+3)/4))*4;
+        for(size_t i=start;i<std::min(start+4,lines.size());++i){if(i>start)body+='\n';body+=lines[i];}
+        hint=alert?"BOOT 确认当前提醒":"BOOT 返回列表";
+    }else{
+        const char* days[]={"日","一","二","三","四","五","六"};
+        if(synced){snprintf(buf,sizeof(buf),"%02d月%02d日  周%s",local.tm_mon+1,local.tm_mday,days[local.tm_wday]);head=buf;}
+        else head="等待校时";
+        clock=hm;body="北京朝阳  "+weather_+"\n"+weather_range_;hint="说「你好小智」";
+    }
+    std::string render=head+'\n'+title+'\n'+body+'\n'+hint+'\n'+clock;
+    lv_obj_remove_flag(panel_,LV_OBJ_FLAG_HIDDEN);
+    if(render==last_render_)return;
+    last_render_=std::move(render);
+    lv_obj_set_y(body_,clock.empty()?(month?68:74):126);
+    lv_obj_set_height(body_,month?139:130);
+    lv_obj_set_style_text_font(body_,month?&lv_font_montserrat_14:&font_puhui_20_4,0);
+    lv_label_set_text(header_,head.c_str());lv_label_set_text(title_,title.c_str());
+    lv_label_set_text(clock_,clock.c_str());lv_label_set_text(body_,body.c_str());lv_label_set_text(hint_,hint.c_str());
+}

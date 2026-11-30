@@ -1,0 +1,44 @@
+name: CoolKit desktop firmware
+on:
+  push:
+    branches: [firmware/coolkit-desktop]
+    paths: ['firmware/**', '.github/workflows/coolkit.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.4.2
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: 78/xiaozhi-esp32
+          ref: f8c9126442d50f0800bd291b19af9114832fe817
+          path: upstream
+          persist-credentials: false
+      - run: |
+          source "$IDF_PATH/export.sh"
+          python firmware/prepare.py upstream
+          cd upstream
+          idf.py -DIDF_TARGET=esp32s3 build
+          mkdir ../images
+          cp build/xiaozhi.bin build/partition_table/partition-table.bin sdkconfig dependencies.lock ../images/
+          model=$(python -c 'import json; d=json.load(open("build/flasher_args.json")); print(next(path for addr,path in d["flash_files"].items() if int(addr,16)==0x10000))')
+          cp "build/$model" ../images/srmodels.bin
+          test "$(stat -c%s ../images/xiaozhi.bin)" -le 6291456
+          test "$(stat -c%s ../images/srmodels.bin)" -le 983040
+          grep -Fx CONFIG_BOARD_TYPE_COOLKIT_DESKTOP=y sdkconfig
+          grep -Fx CONFIG_USE_AFE_WAKE_WORD=y sdkconfig
+          cd ../images
+          sha256sum *.bin > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coolkit-desktop
+          path: images/
