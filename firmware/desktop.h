@@ -19,7 +19,11 @@ private:
     lv_obj_t* title_ = nullptr;
     lv_obj_t* body_ = nullptr;
     lv_obj_t* hint_ = nullptr;
-    lv_obj_t* clock_ = nullptr;
+    lv_obj_t* face_ = nullptr;
+    lv_obj_t *date_label_, *time_label_, *weather_label_, *range_label_;
+    lv_obj_t *air_label_, *wind_label_, *weather_time_label_;
+    void BuildClock();
+    void UpdateClock(const tm& date, bool synced, const char* time);
     lv_obj_t* calendar_ = nullptr;
     std::array<lv_obj_t*,42> dates_{};
     int calendar_day_ = -1;
@@ -29,10 +33,12 @@ private:
     uint32_t page_tick_ = 0;
     std::vector<DeskMessage> snapshot_, pending_;
     std::vector<std::string> acknowledged_;
-    std::string selection_, weather_ = "天气更新中", weather_range_, last_render_;
+    std::string selection_, weather_ = "等待天气", weather_range_ = "--", last_render_;
+    std::string wind_ = "--", air_quality_ = "--", weather_time_;
     bool have_snapshot_ = false, storage_ = false;
     void Tick();
     void Poll();
+    void RefreshWeather();
     bool Merge(const std::string& json);
     void Restore();
     void Save();
