@@ -1,6 +1,7 @@
 #pragma once
 #include "display/display.h"
 #include <array>
+#include <functional>
 #include <ctime>
 #include <mutex>
 #include <string>
@@ -9,7 +10,7 @@ enum class DeskKey { Boot, Prev, Next, Calendar, List };
 struct DeskMessage { std::string id, title, text; };
 class Desktop {
 public:
-    void Start(Display* display);
+    void Start(Display* display, std::function<void()> wake_display);
     bool Press(DeskKey key);
 private:
     enum class Page { Home, Month, List, Detail };
@@ -36,6 +37,14 @@ private:
     std::string selection_, weather_ = "等待天气", weather_range_ = "--", last_render_;
     std::string wind_ = "--", air_quality_ = "--", weather_time_;
     bool have_snapshot_ = false, storage_ = false;
+    std::function<void()> wake_display_;
+    std::array<int64_t,2> deadlines_{};
+    std::array<bool,2> ringing_{};
+    int64_t timer_due_us_ = 0, next_tone_us_ = 0;
+    bool inbox_chime_ = false, tone_scheduled_ = false;
+    void RegisterReminders();
+    void StoreDeadline(size_t slot, int64_t due);
+    void CheckReminders();
     void Tick();
     void Poll();
     void RefreshWeather();

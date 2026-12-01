@@ -195,7 +195,7 @@ public:
         InitializePowerManager();
         InitializeSpi();
         InitializeSt7789Display();
-        desktop_.Start(display_);
+        desktop_.Start(display_, [this]() { power_save_timer_->WakeUp(); });
         InitializeButtons();
         InitializeIot();
         GetBacklight()->RestoreBrightness();

@@ -144,10 +144,17 @@ bool Desktop::Merge(const std::string& raw){
     std::lock_guard<std::mutex> lock(mutex_);
     auto equal=[](const DeskMessage& a,const DeskMessage& b){return a.id==b.id && a.text==b.text && a.title==b.title;};
     if(have_snapshot_ && std::equal(incoming.begin(),incoming.end(),snapshot_.begin(),snapshot_.end(),equal))return true;
+    const size_t previous_pending = pending_.size();
     for(const auto& m:incoming){
         auto q=std::find_if(pending_.begin(),pending_.end(),[&](const DeskMessage& x){return x.id==m.id;});
         if(q!=pending_.end())*q=m;
         else if(!contains(snapshot_,m.id) && std::find(acknowledged_.begin(),acknowledged_.end(),m.id)==acknowledged_.end())pending_.push_back(m);
+    }
+    if (pending_.size() > previous_pending) {
+        inbox_chime_ = true;
+        page_ = Page::Home;
+        page_tick_ = lv_tick_get();
+        ESP_LOGI("Reminders", "inbox received %u new", unsigned(pending_.size() - previous_pending));
     }
     snapshot_.swap(incoming);have_snapshot_=true;
     if(!contains(snapshot_,selection_)){
@@ -241,8 +248,16 @@ size_t Desktop::Selected() const{
     return 0;
 }
 bool Desktop::Press(DeskKey key){
-    if(Application::GetInstance().GetDeviceState()!=kDeviceStateIdle)return false;
     std::lock_guard<std::mutex> lock(mutex_);
+    if (key == DeskKey::Boot && (ringing_[0] || ringing_[1])) {
+        try {
+            StoreDeadline(ringing_[0] ? 0 : 1, 0);
+        } catch (const std::exception& e) {
+            ESP_LOGE("Reminders", "%s", e.what());
+        }
+        return true;
+    }
+    if(Application::GetInstance().GetDeviceState()!=kDeviceStateIdle)return false;
     bool list=page_==Page::List||page_==Page::Detail;
     if(key==DeskKey::Calendar)page_=page_==Page::Month?Page::Home:Page::Month;
     else if(key==DeskKey::List)page_=list?Page::Home:Page::List;
@@ -251,7 +266,9 @@ bool Desktop::Press(DeskKey key){
     }else if(key==DeskKey::Boot && page_==Page::Home && !pending_.empty()){
         acknowledged_.push_back(pending_.front().id);
         if(acknowledged_.size()>100)acknowledged_.erase(acknowledged_.begin());
-        pending_.erase(pending_.begin());Save();
+        pending_.erase(pending_.begin());
+        if (pending_.empty()) inbox_chime_ = false;
+        Save();
     }else if(list && (key==DeskKey::Prev||key==DeskKey::Next)){
         if(!snapshot_.empty()){
             const size_t n=snapshot_.size(),offset=key==DeskKey::Next?1:n-1;
@@ -260,8 +277,10 @@ bool Desktop::Press(DeskKey key){
     }else return false;
     page_tick_=lv_tick_get();return true;
 }
-void Desktop::Start(Display* display){
+void Desktop::Start(Display* display, std::function<void()> wake_display){
+    wake_display_ = std::move(wake_display);
     display_=display;Restore();setenv("TZ","CST-8",1);tzset();
+    RegisterReminders();
     {
         DisplayLockGuard guard(display_);
         panel_=lv_obj_create(lv_screen_active());lv_obj_remove_style_all(panel_);
@@ -371,19 +390,27 @@ void Desktop::UpdateCalendar(const tm& date) {
     }
 }
 void Desktop::Tick(){
-    if(Application::GetInstance().GetDeviceState()!=kDeviceStateIdle){
-        lv_obj_add_flag(panel_,LV_OBJ_FLAG_HIDDEN);return;
-    }
     std::unique_lock<std::mutex> lock(mutex_,std::try_to_lock);
     if(!lock.owns_lock())return;
+    CheckReminders();
+    const bool ringing = ringing_[0] || ringing_[1];
+    if (!ringing && Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+        lv_obj_add_flag(panel_, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
     const uint32_t elapsed=lv_tick_elaps(page_tick_);
     if(page_==Page::Month && elapsed>=20000)page_=Page::Home;
     std::string head,title,body,hint,clock;
     time_t now=time(nullptr);tm local{};localtime_r(&now,&local);bool synced=local.tm_year>=125;
     char buf[160],hm[8]="--:--";if(synced)strftime(hm,sizeof(hm),"%H:%M",&local);
     bool alert=page_==Page::Home && !pending_.empty();
-    bool month=page_==Page::Month;
-    if(month){
+    bool month=!ringing && page_==Page::Month;
+    if (ringing) {
+        head = hm;
+        title = ringing_[0] ? "闹钟" : "倒计时";
+        body = "时间到了";
+        hint = "按 BOOT 停止";
+    } else if(month){
         head="月历";hint="双击音量＋返回";
         if(synced){
             snprintf(buf,sizeof(buf),"%d 年 %d 月",local.tm_year+1900,local.tm_mon+1);head=buf;
