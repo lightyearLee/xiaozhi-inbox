@@ -125,7 +125,8 @@ void Desktop::CheckReminders() {
             else inbox_chime_ = false;
         }
         wake_display_();
-        app.PlayReminderSound(alarm ? Lang::Sounds::P3_EXCLAMATION : Lang::Sounds::P3_POPUP);
+        app.PlayReminderSound(alarm ? Lang::Sounds::P3_DESK_ALARM : Lang::Sounds::P3_DESK_MESSAGE,
+                              alarm ? 72 : 52);
         ESP_LOGI("Reminders", "%s tone queued", alarm ? "clock" : "inbox");
     });
 }

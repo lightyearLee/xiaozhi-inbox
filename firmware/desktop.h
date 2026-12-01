@@ -35,7 +35,7 @@ private:
     std::vector<DeskMessage> snapshot_, pending_;
     std::vector<std::string> acknowledged_;
     std::string selection_, weather_ = "等待天气", weather_range_ = "--", last_render_;
-    std::string wind_ = "--", air_quality_ = "--", weather_time_;
+    std::string wind_ = "--", air_quality_ = "--", weather_time_, weather_day_;
     bool have_snapshot_ = false, storage_ = false;
     std::function<void()> wake_display_;
     std::array<int64_t,2> deadlines_{};
@@ -47,7 +47,8 @@ private:
     void CheckReminders();
     void Tick();
     void Poll();
-    void RefreshWeather();
+    bool RefreshWeather();
+    bool RefreshAir();
     bool Merge(const std::string& json);
     void Restore();
     void Save();

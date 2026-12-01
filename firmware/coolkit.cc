@@ -5,6 +5,7 @@
 #include "application.h"
 #include "button.h"
 #include "desktop.h"
+#include "settings.h"
 #include "config.h"
 #include "power_save_timer.h"
 #include "iot/thing_manager.h"
@@ -87,7 +88,32 @@ private:
         ESP_ERROR_CHECK(spi_bus_initialize(SPI3_HOST, &buscfg, SPI_DMA_CH_AUTO));
     }
 
+    unsigned rotation_ = 0;
+
+    void ApplyRotation(unsigned turns) {
+        DisplayLockGuard guard(display_);
+        // LVGL expresses rotation of the physical display. Rotate the content clockwise.
+        static constexpr lv_display_rotation_t directions[] = {
+            LV_DISPLAY_ROTATION_0, LV_DISPLAY_ROTATION_270,
+            LV_DISPLAY_ROTATION_180, LV_DISPLAY_ROTATION_90
+        };
+        // The square glass occupies the first 240 rows of the ST7789's 320-row RAM.
+        // Mirroring the long axis moves the visible window by 80 pixels.
+        lv_display_set_rotation(lv_display_get_default(), directions[turns]);
+        ESP_ERROR_CHECK(esp_lcd_panel_set_gap(panel_, turns == 3 ? 80 : 0, turns == 2 ? 80 : 0));
+        lv_obj_invalidate(lv_screen_active());
+        rotation_ = turns;
+    }
+
     void InitializeButtons() {
+        boot_button_.OnDoubleClick([this]() {
+            Application::GetInstance().Schedule([this]() {
+                power_save_timer_->WakeUp();
+                ApplyRotation((rotation_ + 1) % 4);
+                Settings("desktop_screen", true).SetInt("rotation", rotation_);
+                ESP_LOGI(TAG, "Screen rotated clockwise to %u degrees", rotation_ * 90);
+            });
+        });
         boot_button_.OnClick([this]() {
             power_save_timer_->WakeUp();
             auto& app = Application::GetInstance();
@@ -196,6 +222,8 @@ public:
         InitializeSpi();
         InitializeSt7789Display();
         desktop_.Start(display_, [this]() { power_save_timer_->WakeUp(); });
+        const int orientation = Settings("desktop_screen").GetInt("rotation", 0);
+        if (orientation > 0 && orientation < 4) ApplyRotation(orientation);
         InitializeButtons();
         InitializeIot();
         GetBacklight()->RestoreBrightness();
