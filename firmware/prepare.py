@@ -9,7 +9,8 @@ board = root / 'main/boards/coolkit-xz-02'
 board.mkdir(exist_ok=False)
 for name in ['config.h', 'power_manager.h']:
     shutil.copy(root / 'main/boards/xingzhi-cube-1.54tft-wifi' / name, board / name)
-for name in ['coolkit.cc', 'desktop.h', 'desktop.cc', 'reminder_tools.cc', 'clock_digits.c', 'lunar_date.h']:
+for name in ['coolkit.cc', 'desktop.h', 'desktop.cc', 'reminder_tools.cc', 'clock_digits.c',
+             'lunar_date.h', 'muse_display.h', 'muse_display.cc', 'muse_faces.bgra']:
     shutil.copy(src / name, board / name)
 
 for asset in ['desk_alarm.p3', 'desk_message.p3']:
@@ -26,13 +27,50 @@ replace('main/Kconfig.projbuild', '    config BOARD_TYPE_BREAD_COMPACT_WIFI\n',
         '    config BOARD_TYPE_COOLKIT_DESKTOP\n        bool "CoolKit XZ-02 Desktop"\n        depends on IDF_TARGET_ESP32S3\n    config BOARD_TYPE_BREAD_COMPACT_WIFI\n')
 replace('main/CMakeLists.txt', 'if(CONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI)\n',
         'if(CONFIG_BOARD_TYPE_COOLKIT_DESKTOP)\n    set(BOARD_TYPE "coolkit-xz-02")\nelseif(CONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI)\n')
-replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.6")')
+with (root / 'main/CMakeLists.txt').open('a') as f:
+    f.write('\nif(CONFIG_BOARD_TYPE_COOLKIT_DESKTOP)\n'
+            '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/muse_faces.bgra" BINARY)\n'
+            'endif()\n')
+replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.7")')
 # Official activation and conversation provisioning continue; a stock OTA would replace this UI.
 app = root / 'main/application.cc'
 text = app.read_text()
 start = text.index('        if (ota_.HasNewVersion()) {')
 end = text.index('        ota_.MarkCurrentVersionValid();', start)
 app.write_text(text[:start] + text[end:])
+
+# Mirror the existing status bar updates into the clock without re-reading Wi-Fi or the battery.
+replace('main/display/display.h', '    virtual void UpdateStatusBar(bool update_all = false);', """    virtual void UpdateStatusBar(bool update_all = false);
+    // Called with the display locked. The labels live for the lifetime of the screen.
+    void MirrorStatusIcons(lv_obj_t* network, lv_obj_t* battery);""")
+replace('main/display/display.h', '    bool muted_ = false;', """    lv_obj_t* clock_network_label_ = nullptr;
+    lv_obj_t* clock_battery_label_ = nullptr;
+    bool muted_ = false;""")
+replace('main/display/display.cc', 'void Display::UpdateStatusBar(bool update_all) {', """void Display::MirrorStatusIcons(lv_obj_t* network, lv_obj_t* battery) {
+    clock_network_label_ = network;
+    clock_battery_label_ = battery;
+    if (network_icon_) lv_label_set_text(clock_network_label_, network_icon_);
+    if (battery_icon_) lv_label_set_text(clock_battery_label_, battery_icon_);
+}
+
+void Display::UpdateStatusBar(bool update_all) {""")
+replace('main/display/display.cc', '            lv_label_set_text(battery_label_, battery_icon_);',
+        '            lv_label_set_text(battery_label_, battery_icon_);\n'
+        '            if (clock_battery_label_) lv_label_set_text(clock_battery_label_, battery_icon_);')
+replace('main/display/display.cc', '                lv_label_set_text(network_label_, network_icon_);',
+        '                lv_label_set_text(network_label_, network_icon_);\n'
+        '                if (clock_network_label_) lv_label_set_text(clock_network_label_, network_icon_);')
+
+# Use local conversation events even when the server sends no emotion.
+replace('main/application.cc', '                    display->SetChatMessage("user", message.c_str());',
+        '                    display->SetChatMessage("user", message.c_str());\n'
+        '                    if (device_state_ == kDeviceStateListening) display->SetEmotion("thinking");')
+for status in ('CONNECTING', 'LISTENING'):
+    replace('main/application.cc',
+            f'            display->SetStatus(Lang::Strings::{status});\n            display->SetEmotion("neutral");',
+            f'            display->SetStatus(Lang::Strings::{status});\n            display->SetEmotion("{status.lower()}");')
+replace('main/application.cc', '            display->SetStatus(Lang::Strings::SPEAKING);',
+        '            display->SetStatus(Lang::Strings::SPEAKING);\n            display->SetEmotion("speaking");')
 # Use UTC system time for TLS, Beijing time for localtime() and for the upstream status bar.
 ota = root / 'main/ota.cc'
 text = ota.read_text()

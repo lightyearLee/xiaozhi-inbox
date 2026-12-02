@@ -18,6 +18,7 @@
 #include <freertos/task.h>
 
 LV_FONT_DECLARE(font_puhui_20_4);
+LV_FONT_DECLARE(font_awesome_20_4);
 LV_FONT_DECLARE(clock_digits);
 namespace {
 constexpr int InboxIntervalSeconds = 5 * 60;
@@ -398,7 +399,11 @@ void Desktop::BuildClock() {
     lv_obj_set_style_bg_opa(face_, LV_OPA_COVER, 0);
     lv_obj_add_flag(face_, LV_OBJ_FLAG_HIDDEN);
 
-    date_label_ = label(face_, 0, 0, 240, 25, muted, &font_puhui_20_4);
+    auto wifi = label(face_, 9, 2, 28, 23, muted, &font_awesome_20_4);
+    auto battery = label(face_, 201, 2, 30, 23, muted, &font_awesome_20_4);
+    lv_obj_set_style_text_align(battery, LV_TEXT_ALIGN_RIGHT, 0);
+    display_->MirrorStatusIcons(wifi, battery);
+    date_label_ = label(face_, 37, 0, 166, 25, muted, &font_puhui_20_4);
     lv_obj_set_style_text_align(date_label_, LV_TEXT_ALIGN_CENTER, 0);
     lunar_label_ = label(face_, 0, 24, 240, 26, muted, &font_puhui_20_4);
     lv_obj_set_style_text_align(lunar_label_, LV_TEXT_ALIGN_CENTER, 0);
