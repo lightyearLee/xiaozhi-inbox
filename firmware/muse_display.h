@@ -9,8 +9,12 @@ public:
     void SetEmotion(const char* emotion) override;
     void SetIcon(const char* icon) override;
     void SetPreviewImage(const lv_img_dsc_t* image) override;
+    void SetChatMessage(const char* role, const char* text) override;
 
 private:
+    void UseSubtitleArea(bool enabled);
+    void UpdateSubtitleScroll();
     lv_obj_t* avatar_ = nullptr;
+    lv_obj_t* subtitle_area_ = nullptr;
     bool showing_avatar_ = false;
 };
