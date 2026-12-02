@@ -31,7 +31,7 @@ with (root / 'main/CMakeLists.txt').open('a') as f:
     f.write('\nif(CONFIG_BOARD_TYPE_COOLKIT_DESKTOP)\n'
             '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/muse_faces.bgra" BINARY)\n'
             'endif()\n')
-replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.7")')
+replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.8")')
 # Official activation and conversation provisioning continue; a stock OTA would replace this UI.
 app = root / 'main/application.cc'
 text = app.read_text()
