@@ -21,7 +21,7 @@ private:
     lv_obj_t* body_ = nullptr;
     lv_obj_t* hint_ = nullptr;
     lv_obj_t* face_ = nullptr;
-    lv_obj_t *date_label_, *time_label_, *weather_label_, *range_label_;
+    lv_obj_t *lunar_label_, *date_label_, *time_label_, *weather_label_, *range_label_;
     lv_obj_t *air_label_, *wind_label_, *weather_time_label_;
     void BuildClock();
     void UpdateClock(const tm& date, bool synced, const char* time);

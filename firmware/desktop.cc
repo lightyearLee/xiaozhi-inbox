@@ -1,4 +1,5 @@
 #include "desktop.h"
+#include "lunar_date.h"
 #include "application.h"
 #include <algorithm>
 #include <cmath>
@@ -397,8 +398,10 @@ void Desktop::BuildClock() {
     lv_obj_set_style_bg_opa(face_, LV_OPA_COVER, 0);
     lv_obj_add_flag(face_, LV_OBJ_FLAG_HIDDEN);
 
-    date_label_ = label(face_, 0, 20, 240, 25, muted, &font_puhui_20_4);
+    date_label_ = label(face_, 0, 0, 240, 25, muted, &font_puhui_20_4);
     lv_obj_set_style_text_align(date_label_, LV_TEXT_ALIGN_CENTER, 0);
+    lunar_label_ = label(face_, 0, 24, 240, 26, muted, &font_puhui_20_4);
+    lv_obj_set_style_text_align(lunar_label_, LV_TEXT_ALIGN_CENTER, 0);
     time_label_ = label(face_, 0, 50, 240, 60, ink, &clock_digits);
     lv_obj_set_style_text_align(time_label_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_letter_space(time_label_, 3, 0);
@@ -433,6 +436,7 @@ void Desktop::UpdateClock(const tm& date, bool synced, const char* time) {
     char buf[64] = "等待校时";
     if (synced) snprintf(buf, sizeof(buf), "%d月%d日  周%s", date.tm_mon + 1, date.tm_mday, days[date.tm_wday]);
     lv_label_set_text(date_label_, buf);
+    lv_label_set_text(lunar_label_, synced ? lunar_calendar::Format(date).c_str() : "");
     lv_label_set_text(time_label_, time);
     lv_label_set_text(weather_label_, weather_.c_str());
     lv_label_set_text(range_label_, weather_range_.c_str());
