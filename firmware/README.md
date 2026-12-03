@@ -1,6 +1,6 @@
 # CoolKit XZ-02 小智桌面固件
 
-目标硬件为 AIXZ-01 V1.0.1（CoolKit XZ-02、ESP32-S3、16 MiB Flash、8 MiB PSRAM、ST7789 240 × 240）。桌面基于小智 1.7.4 的固定提交构建，工程版本为 `1.7.4-desktop.12`。设备通过小智官方接口完成激活和语音会话，首次安装带无线更新的版本需要 USB。
+目标硬件为 AIXZ-01 V1.0.1（CoolKit XZ-02、ESP32-S3、16 MiB Flash、8 MiB PSRAM、ST7789 240 × 240）。桌面基于小智 1.7.4 的固定提交构建，工程版本为 `1.7.4-desktop.13`。设备通过小智官方接口完成激活和语音会话，首次安装带无线更新的版本需要 USB。
 
 ## 实体键
 
@@ -39,9 +39,9 @@ Actions 工作流在 ESP-IDF 5.4.2 容器内检出小智固定提交 `f8c9126442
 
 ## 英文故事
 
-说「播放英文故事」或在待机时长按 BOOT，即可收听 [Fun Kids Story Quest Radio](https://www.funkidslive.com/player/story-quest/)。说「停止电台」或在待机时再次长按可关闭。对话、闹钟和倒计时优先使用扬声器，恢复时从直播现场继续。电台支持三击熄屏收听，播放期间 CPU 使用 240 MHz。重启后默认关闭。
+说「播放英文故事」或在待机时长按 BOOT，即可收听 [Fun Kids Story Quest 官方播客](https://www.funkidslive.com/podcast/story-quest-stories-for-kids/about/)。说「停止电台」或在待机时再次长按可关闭。对话、闹钟和倒计时优先使用扬声器，提醒或对话结束后从暂停处继续。支持三击熄屏收听，播放期间 CPU 使用 240 MHz。重启后默认关闭。
 
-设备内置官方 MP3 直播地址，并每小时从 main 分支的 `xiaozhi/radio.json` 读取更新。保留 `version: 1` 和 `station.id: "story-quest"`，更换 `station.url` 后在下一次连接生效。播放需要可直连电台的 Wi-Fi。解码使用 [minimp3](https://github.com/lieff/minimp3/tree/48e3a085f0e1a99446b34614e1e7f17f09dc2e82)，使用 CC0 许可。
+设备内置四集官方播客，每集开头先在 PSRAM 缓存 96 KiB，播放和下载独立运行。缓存耗尽时自动续缓冲。当前一集播完后顺序播放下一集，播完列表回到时钟。待机时每小时读取 main 分支的 `xiaozhi/radio.json`。通过 `station.episodes` 编辑单集列表，下一次开启时生效。播放需要能连接节目服务器的 Wi-Fi。解码使用 [minimp3](https://github.com/lieff/minimp3/tree/48e3a085f0e1a99446b34614e1e7f17f09dc2e82)，使用 CC0 许可。
 
 ## 无线更新
 

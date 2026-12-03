@@ -316,12 +316,18 @@ void Desktop::Poll() {
         if (now >= next_radio && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
             next_radio = now + 3600;
             std::string raw;
-            if (get(radio_url, "Radio preset", raw)) {
+            if (get(radio_url, "Story Quest playlist", raw)) {
                 auto config = parse(raw);
                 const auto* station = field(config.get(), "station");
+                const auto* episodes = field(station, "episodes");
                 if (cJSON_GetNumberValue(field(config.get(), "version")) == 1 &&
-                    stringValue(field(station, "id")) == "story-quest")
-                    StoryRadio::UpdateSource(stringValue(field(station, "url")));
+                    stringValue(field(station, "id")) == "story-quest" &&
+                    cJSON_IsArray(episodes) && cJSON_GetArraySize(episodes) <= 16) {
+                    std::vector<std::string> urls;
+                    const cJSON* episode;
+                    cJSON_ArrayForEach(episode, episodes) urls.push_back(stringValue(field(episode, "url")));
+                    StoryRadio::UpdateEpisodes(std::move(urls));
+                }
             }
         }
         if (now >= next_air && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
@@ -558,7 +564,7 @@ void Desktop::Tick(){
     }else if(StoryRadio::Enabled()){
         head = hm;
         title = "英文故事";
-        body = std::string("Story Quest Radio\n") + StoryRadio::Status();
+        body = std::string("Story Quest\n") + StoryRadio::Status();
         hint = "长按 BOOT 停止";
     }else{
         clock=hm;
