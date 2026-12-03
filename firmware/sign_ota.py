@@ -23,7 +23,10 @@ def main():
     parser.add_argument("archive", type=Path)
     parser.add_argument("--key", required=True, type=Path, help="Local EC P-256 private key")
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--asset-id", help="GitHub release asset ID for the verified xiaozhi.bin")
     args = parser.parse_args()
+    if args.asset_id is not None and not re.fullmatch(r"[1-9][0-9]{0,19}", args.asset_id):
+        parser.error("--asset-id must be a positive numeric GitHub asset ID")
     with ZipFile(args.archive) as archive:
         for name, expected in COMPATIBLE.items():
             if hashlib.sha256(archive.read(name)).hexdigest() != expected:
@@ -46,12 +49,15 @@ def main():
     if openssl("pkey", "-in", str(args.key), "-pubout") != public_key:
         parser.error("Private key does not match the firmware's public key")
 
-    payload = json.dumps({
+    fields = {
         "board": "coolkit-xz-02",
         "version": version,
         "bytes": len(app),
         "sha256": digest,
-    }, separators=(",", ":")).encode()
+    }
+    if args.asset_id:
+        fields["asset_id"] = args.asset_id
+    payload = json.dumps(fields, separators=(",", ":")).encode()
     signature = openssl("dgst", "-sha256", "-sign", str(args.key), data=payload)
     envelope = {
         "payload": base64.b64encode(payload).decode(),

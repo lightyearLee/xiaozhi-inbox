@@ -21,6 +21,7 @@
 #include <memory>
 #include <mutex>
 #include <string_view>
+#include <strings.h>
 #include <type_traits>
 
 extern const unsigned char ota_public_start[] asm("_binary_ota_public_pem_start");
@@ -42,6 +43,7 @@ constexpr ManifestSource ManifestSources[] = {
      "application/json"},
 };
 constexpr char ReleaseBase[] = "https://github.com/lightyearLee/xiaozhi-inbox/releases/download/coolkit-ota-";
+constexpr char AssetApiBase[] = "https://api.github.com/repos/lightyearLee/xiaozhi-inbox/releases/assets/";
 constexpr std::string_view VersionPrefix = "1.7.4-desktop.";
 constexpr size_t SlotSize = 0x600000;
 
@@ -49,6 +51,7 @@ struct Manifest {
     std::string version;
     std::string sha;
     size_t bytes = 0;
+    std::string asset_id;
 };
 
 using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
@@ -99,7 +102,12 @@ bool VerifyManifest(const std::string& envelope, Manifest& manifest) {
     if (strcmp(Field(body.get(), "board"), "coolkit-xz-02") ||
         !cJSON_IsNumber(size) || size->valuedouble != size->valueint ||
         size->valueint < 1024 || size->valueint > SlotSize) return false;
-    manifest = {Field(body.get(), "version"), Field(body.get(), "sha256"), static_cast<size_t>(size->valueint)};
+    manifest = {Field(body.get(), "version"), Field(body.get(), "sha256"), static_cast<size_t>(size->valueint),
+                Field(body.get(), "asset_id")};
+    const auto* asset_id = cJSON_GetObjectItemCaseSensitive(body.get(), "asset_id");
+    if (asset_id && (!cJSON_IsString(asset_id) || manifest.asset_id.empty() ||
+        manifest.asset_id.size() > 20 || manifest.asset_id.front() == '0' ||
+        manifest.asset_id.find_first_not_of("0123456789") != std::string::npos)) return false;
     return Revision(manifest.version) > 0 && manifest.sha.size() == 64 &&
            manifest.sha.find_first_not_of("0123456789abcdef") == std::string::npos;
 }
@@ -252,37 +260,77 @@ esp_err_t WriteFirmware(const Manifest& manifest, const esp_partition_t* target,
     return esp_ota_set_boot_partition(target);
 }
 
+esp_err_t CaptureRedirect(esp_http_client_event_t* event) {
+    if (event->event_id != HTTP_EVENT_ON_HEADER || !event->header_key || !event->header_value ||
+        strcasecmp(event->header_key, "Location") != 0) return ESP_OK;
+
+    const std::string_view value(event->header_value);
+    auto& redirect = *static_cast<std::string*>(event->user_data);
+    if (value.size() < 9 || value.size() > 3072 || value.substr(0, 8) != "https://") return ESP_OK;
+    for (const unsigned char c : value) {
+        if (c <= 32 || c >= 127) return ESP_OK;
+    }
+    redirect = value;
+    return ESP_OK;
+}
+
+esp_err_t DownloadFrom(const Manifest& manifest, const esp_partition_t* target, std::string url,
+                       bool asset_api) {
+    const char* source = asset_api ? "GitHub asset API" : "GitHub Releases";
+    for (int hop = 0; hop < 4; ++hop) {
+        std::string redirect;
+        const esp_http_client_config_t config = {
+            .url = url.c_str(),
+            .user_agent = "CoolKitDesktop-OTA/1.0",
+            .timeout_ms = 15000,
+            .disable_auto_redirect = true,
+            .event_handler = CaptureRedirect,
+            .buffer_size = 4096,
+            .user_data = &redirect,
+            .crt_bundle_attach = esp_crt_bundle_attach,
+        };
+        auto raw = esp_http_client_init(&config);
+        if (!raw) return ESP_ERR_NO_MEM;
+        std::unique_ptr<std::remove_pointer_t<esp_http_client_handle_t>, decltype(&esp_http_client_cleanup)>
+            client(raw, esp_http_client_cleanup);
+        esp_http_client_set_header(raw, "Accept-Encoding", "identity");
+        if (asset_api && hop == 0) esp_http_client_set_header(raw, "Accept", "application/octet-stream");
+
+        const auto err = esp_http_client_open(raw, 0);
+        if (err != ESP_OK) {
+            ESP_LOGW(Tag, "%s connection, hop %d: %s", source, hop, esp_err_to_name(err));
+            return err;
+        }
+        if (esp_http_client_fetch_headers(raw) < 0) {
+            ESP_LOGW(Tag, "%s response headers, hop %d", source, hop);
+            return ESP_ERR_HTTP_FETCH_HEADER;
+        }
+        const int code = esp_http_client_get_status_code(raw);
+        if (code == 200) return WriteFirmware(manifest, target, raw);
+        if (redirect.empty() || (code != 301 && code != 302 && code != 303 && code != 307 && code != 308)) {
+            ESP_LOGW(Tag, "%s response, hop %d: HTTP %d", source, hop, code);
+            return ESP_FAIL;
+        }
+        url = std::move(redirect);
+    }
+    return ESP_ERR_HTTP_MAX_REDIRECT;
+}
+
 esp_err_t Download(const Manifest& manifest) {
     const auto* target = esp_ota_get_next_update_partition(nullptr);
     if (!target || target->size != SlotSize || manifest.bytes > target->size)
         return ESP_ERR_INVALID_SIZE;
-    const std::string url = ReleaseBase + manifest.version + "-" + manifest.sha.substr(0, 16) + "/xiaozhi.bin";
-    const esp_http_client_config_t config = {
-        .url = url.c_str(),
-        .timeout_ms = 15000,
-        .disable_auto_redirect = true,
-        .buffer_size = 4096,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-    };
-    auto raw = esp_http_client_init(&config);
-    if (!raw) return ESP_ERR_NO_MEM;
-    std::unique_ptr<std::remove_pointer_t<esp_http_client_handle_t>, decltype(&esp_http_client_cleanup)>
-        client(raw, esp_http_client_cleanup);
-    for (int attempt = 0; attempt < 4; ++attempt) {
-        auto err = esp_http_client_open(raw, 0);
-        if (err != ESP_OK) return err;
-        if (esp_http_client_fetch_headers(raw) < 0) return ESP_FAIL;
-        const int code = esp_http_client_get_status_code(raw);
-        if (code == 200) return WriteFirmware(manifest, target, raw);
-        if (code != 301 && code != 302 && code != 303 && code != 307 && code != 308) return ESP_FAIL;
 
-        char location[3072];
-        err = esp_http_client_set_redirection(raw);
-        if (err != ESP_OK || esp_http_client_get_url(raw, location, sizeof(location)) != ESP_OK ||
-            std::string_view(location).substr(0, 8) != "https://") return ESP_FAIL;
-        esp_http_client_close(raw);
+    if (!manifest.asset_id.empty()) {
+        const auto err = DownloadFrom(manifest, target, AssetApiBase + manifest.asset_id, true);
+        if (err == ESP_OK) return err;
+        ESP_LOGW(Tag, "GitHub asset API failed: %s; trying GitHub Releases", esp_err_to_name(err));
+        std::lock_guard<std::mutex> lock(mutex);
+        status.message = "正在连接备用更新源";
     }
-    return ESP_FAIL;
+    return DownloadFrom(manifest, target,
+                        ReleaseBase + manifest.version + "-" + manifest.sha.substr(0, 16) + "/xiaozhi.bin",
+                        false);
 }
 
 void InstallFirmware() {
@@ -303,7 +351,10 @@ void InstallFirmware() {
     ESP_LOGW(Tag, "Update failed: %s", esp_err_to_name(err));
     {
         std::lock_guard<std::mutex> lock(mutex);
-        status = {"更新失败\n可重新检查", false, false};
+        const char* message = "更新失败\n可重新检查";
+        if (err == ESP_ERR_HTTP_CONNECT || err == ESP_ERR_HTTP_FETCH_HEADER) message = "下载连接失败\n可重新检查";
+        else if (err == ESP_ERR_INVALID_CRC) message = "固件校验失败\n可重新检查";
+        status = {message, false, false};
         installing = false;
     }
 }

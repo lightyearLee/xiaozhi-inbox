@@ -1,6 +1,6 @@
 # CoolKit XZ-02 小智桌面固件
 
-目标硬件为 AIXZ-01 V1.0.1（CoolKit XZ-02、ESP32-S3、16 MiB Flash、8 MiB PSRAM、ST7789 240 × 240）。桌面基于小智 1.7.4 的固定提交构建，工程版本为 `1.7.4-desktop.15`。设备通过小智官方接口完成激活和语音会话，首次安装带无线更新的版本需要 USB。
+目标硬件为 AIXZ-01 V1.0.1（CoolKit XZ-02、ESP32-S3、16 MiB Flash、8 MiB PSRAM、ST7789 240 × 240）。桌面基于小智 1.7.4 的固定提交构建，工程版本为 `1.7.4-desktop.16`。设备通过小智官方接口完成激活和语音会话，首次安装带无线更新的版本需要 USB。
 
 ## 实体键
 
@@ -47,4 +47,4 @@ Actions 工作流在 ESP-IDF 5.4.2 容器内检出小智固定提交 `f8c9126442
 
 接好电源。双击音量＋打开月历，再长按 BOOT 进入更新页。有更新时短按 BOOT 才开始安装。设备使用内置公钥验证版本清单，再校验应用镜像的 SHA-256。校验通过后才切换启动槽。新版本初始化完成并连上对话服务后会确认启动。启用回退的 bootloader 可在新版本未通过启动确认时回到先前版本。两个应用槽交替使用。OTA 只写应用槽和启动选择，原有语音模型和数据分区可随两版固件共用。
 
-发布者先校验 GitHub Actions 产物，再用 `sign_ota.py` 和本机私钥签发清单。将 `xiaozhi.bin` 发布于脚本输出的 GitHub release 标签后，把生成的清单提交到 main 分支的 `xiaozhi/firmware.json`。设备优先通过 GitHub Contents API 用 HTTPS 读取清单，并在该地址不可用或未找到新版时检查 GitHub Raw。分区或语音模型变化的版本需要 USB 安装。
+发布者先校验 GitHub Actions 产物，比对 GitHub release 上 `xiaozhi.bin` 的大小和 SHA-256，然后用 `sign_ota.py --asset-id`、已核对的资源 ID 和本机私钥签发清单，提交到 main 分支的 `xiaozhi/firmware.json`。设备优先通过 GitHub Contents API 用 HTTPS 读取清单，并在该地址不可用或未找到新版时检查 GitHub Raw。清单包含资源 ID 时，固件优先从 GitHub API 下载，失败后尝试 GitHub Releases 链接。分区或语音模型变化的版本需要 USB 安装。
