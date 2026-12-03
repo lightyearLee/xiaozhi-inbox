@@ -81,6 +81,8 @@ end = text.index('}',start)+1
 ota.write_text((text[:start]+text[end:]).replace('        cJSON *timezone_offset = cJSON_GetObjectItem(server_time, "timezone_offset");',''))
 with (root / 'sdkconfig.defaults.esp32s3').open('a') as f:
     f.write('\nCONFIG_BOARD_TYPE_COOLKIT_DESKTOP=y\nCONFIG_PM_ENABLE=y\nCONFIG_LV_FONT_MONTSERRAT_48=y\nCONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y\n')
+    # Permit the international stream to keep more than four TCP segments in flight.
+    f.write('CONFIG_LWIP_TCP_WND_DEFAULT=28800\nCONFIG_LWIP_TCP_RECVMBOX_SIZE=24\n')
 with (root / 'partitions/v1/16m.csv').open('a') as f:
     f.write('\ndeskstore, data, nvs, 0xd00000, 0x300000,\n')
 
