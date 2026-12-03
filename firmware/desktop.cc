@@ -349,8 +349,9 @@ bool Desktop::Press(DeskKey key){
     }else return false;
     page_tick_=lv_tick_get();return true;
 }
-void Desktop::Start(Display* display, std::function<void()> wake_display){
+void Desktop::Start(Display* display, std::function<void()> wake_display, std::function<bool(bool)> update_standby){
     wake_display_ = std::move(wake_display);
+    update_standby_ = std::move(update_standby);
     display_=display;Restore();setenv("TZ","CST-8",1);tzset();
     RegisterReminders();
     {
@@ -473,6 +474,7 @@ void Desktop::Tick(){
     if(!lock.owns_lock())return;
     CheckReminders();
     const bool ringing = ringing_[0] || ringing_[1];
+    if (!update_standby_(ringing || !pending_.empty())) return;
     if (!ringing && Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
         lv_obj_add_flag(panel_, LV_OBJ_FLAG_HIDDEN);
         return;

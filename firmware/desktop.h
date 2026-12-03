@@ -10,7 +10,7 @@ enum class DeskKey { Boot, Prev, Next, Calendar, List };
 struct DeskMessage { std::string id, title, text; };
 class Desktop {
 public:
-    void Start(Display* display, std::function<void()> wake_display);
+    void Start(Display* display, std::function<void()> wake_display, std::function<bool(bool)> update_standby);
     bool Press(DeskKey key);
 private:
     enum class Page { Home, Month, List, Detail };
@@ -38,6 +38,7 @@ private:
     std::string wind_ = "--", air_quality_ = "--", weather_time_, weather_day_;
     bool have_snapshot_ = false, storage_ = false;
     std::function<void()> wake_display_;
+    std::function<bool(bool)> update_standby_;
     std::array<int64_t,2> deadlines_{};
     std::array<bool,2> ringing_{};
     int64_t timer_due_us_ = 0, next_tone_us_ = 0;

@@ -8,7 +8,8 @@
 #include "muse_display.h"
 #include "settings.h"
 #include "config.h"
-#include "power_save_timer.h"
+#include <atomic>
+#include <esp_pm.h>
 #include "iot/thing_manager.h"
 #include "led/single_led.h"
 #include "assets/lang_config.h"
@@ -19,7 +20,6 @@
 #include <wifi_station.h>
 
 #include <driver/rtc_io.h>
-#include <esp_sleep.h>
 
 #define TAG "CoolKitDesktop"
 
@@ -34,48 +34,67 @@ private:
     Button volume_down_button_;
     SpiLcdDisplay* display_ = nullptr;
     Desktop desktop_;
-    PowerSaveTimer* power_save_timer_;
     PowerManager* power_manager_;
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
     esp_lcd_panel_handle_t panel_ = nullptr;
 
-    void InitializePowerManager() {
-        power_manager_ = new PowerManager(GPIO_NUM_38);
-        power_manager_->OnChargingStatusChanged([this](bool is_charging) {
-            if (is_charging) {
-                power_save_timer_->SetEnabled(false);
-            } else {
-                power_save_timer_->SetEnabled(true);
-            }
-        });
+    enum class Screen { On, Dim, Off };
+    Screen screen_ = Screen::On;
+    std::atomic<bool> manual_standby_{false};
+    std::atomic<uint32_t> last_activity_{0};
+    int cpu_mhz_ = 0;
+    uint32_t last_pm_error_ = 0;
+    bool retry_pm_ = false;
+
+    void NoteActivity() {
+        last_activity_.store(lv_tick_get());
     }
 
-    void InitializePowerSaveTimer() {
-        rtc_gpio_init(GPIO_NUM_21);
-        rtc_gpio_set_direction(GPIO_NUM_21, RTC_GPIO_MODE_OUTPUT_ONLY);
-        rtc_gpio_set_level(GPIO_NUM_21, 1);
+    void SetCpuFrequency(int mhz) {
+        if (cpu_mhz_ == mhz || (retry_pm_ && lv_tick_elaps(last_pm_error_) < 1000)) return;
+        esp_pm_config_t config{};
+        config.max_freq_mhz = mhz;
+        config.min_freq_mhz = mhz;
+        config.light_sleep_enable = false;
+        const esp_err_t err = esp_pm_configure(&config);
+        retry_pm_ = err != ESP_OK;
+        if (retry_pm_) {
+            last_pm_error_ = lv_tick_get();
+            ESP_LOGE(TAG, "CPU %d MHz: %s", mhz, esp_err_to_name(err));
+            return;
+        }
+        cpu_mhz_ = mhz;
+        ESP_LOGI(TAG, "CPU configured at %d MHz", mhz);
+    }
 
-        power_save_timer_ = new PowerSaveTimer(-1, 60, -1);
-        power_save_timer_->OnEnterSleepMode([this]() {
-            ESP_LOGI(TAG, "Enabling sleep mode");
-            display_->SetChatMessage("system", "");
-            display_->SetEmotion("sleepy");
-            GetBacklight()->SetBrightness(12);
-        });
-        power_save_timer_->OnExitSleepMode([this]() {
-            display_->SetChatMessage("system", "");
-            display_->SetEmotion("neutral");
-            GetBacklight()->RestoreBrightness();
-        });
-        power_save_timer_->OnShutdownRequest([this]() {
-            ESP_LOGI(TAG, "Shutting down");
-            rtc_gpio_set_level(GPIO_NUM_21, 0);
-            // 启用保持功能，确保睡眠期间电平不变
-            rtc_gpio_hold_en(GPIO_NUM_21);
-            esp_lcd_panel_disp_on_off(panel_, false); //关闭显示
-            esp_deep_sleep_start();
-        });
-        power_save_timer_->SetEnabled(true);
+    // Only the desktop's LVGL timer applies screen and CPU transitions.
+    bool UpdateStandby(bool attention) {
+        const bool idle = Application::GetInstance().CanEnterSleepMode();
+        const bool manual = manual_standby_.load();
+        const bool battery = power_manager_->IsDischarging();
+        if (!idle || !battery || (manual && attention)) NoteActivity();
+        Screen next = Screen::On;
+        if (idle && manual && !attention) {
+            next = Screen::Off;
+        } else if (idle && !manual && battery && lv_tick_elaps(last_activity_.load()) >= 60000) {
+            next = Screen::Dim;
+        }
+        SetCpuFrequency(next == Screen::Off ? 160 : CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+        if (next != screen_) {
+            if (next == Screen::Off || screen_ == Screen::Off) {
+                const esp_err_t err = esp_lcd_panel_disp_on_off(panel_, next != Screen::Off);
+                if (err != ESP_OK) {
+                    ESP_LOGW(TAG, "Panel power: %s", esp_err_to_name(err));
+                    return true; // Retry the transition on the next tick.
+                }
+            }
+            if (next == Screen::On) GetBacklight()->RestoreBrightness();
+            else GetBacklight()->SetBrightness(next == Screen::Off ? 0 : 12);
+            if (screen_ == Screen::Off) lv_obj_invalidate(lv_screen_active());
+            screen_ = next;
+            ESP_LOGI(TAG, "Screen %s", next == Screen::Off ? "off" : next == Screen::Dim ? "dim" : "on");
+        }
+        return next != Screen::Off;
     }
 
     void InitializeSpi() {
@@ -107,16 +126,22 @@ private:
     }
 
     void InitializeButtons() {
+        boot_button_.OnMultipleClick([this]() {
+            NoteActivity();
+            const bool enabled = !manual_standby_.load();
+            manual_standby_.store(enabled);
+            ESP_LOGI(TAG, "Manual standby %s", enabled ? "enabled" : "disabled");
+        }, 3);
         boot_button_.OnDoubleClick([this]() {
             Application::GetInstance().Schedule([this]() {
-                power_save_timer_->WakeUp();
+                NoteActivity();
                 ApplyRotation((rotation_ + 1) % 4);
                 Settings("desktop_screen", true).SetInt("rotation", rotation_);
                 ESP_LOGI(TAG, "Screen rotated clockwise to %u degrees", rotation_ * 90);
             });
         });
         boot_button_.OnClick([this]() {
-            power_save_timer_->WakeUp();
+            NoteActivity();
             auto& app = Application::GetInstance();
             if (app.GetDeviceState() == kDeviceStateStarting && !WifiStation::GetInstance().IsConnected()) {
                 ResetWifiConfiguration();
@@ -125,7 +150,7 @@ private:
         });
 
         volume_up_button_.OnClick([this]() {
-            power_save_timer_->WakeUp();
+            NoteActivity();
             if (desktop_.Press(DeskKey::Prev)) return;
             auto codec = GetAudioCodec();
             auto volume = codec->output_volume() + 10;
@@ -137,21 +162,21 @@ private:
         });
 
         volume_up_button_.OnDoubleClick([this]() {
-            power_save_timer_->WakeUp();
+            NoteActivity();
             desktop_.Press(DeskKey::Calendar);
         });
         volume_down_button_.OnDoubleClick([this]() {
-            power_save_timer_->WakeUp();
+            NoteActivity();
             desktop_.Press(DeskKey::List);
         });
         volume_up_button_.OnLongPress([this]() {
-            power_save_timer_->WakeUp();
+            NoteActivity();
             GetAudioCodec()->SetOutputVolume(100);
             GetDisplay()->ShowNotification(Lang::Strings::MAX_VOLUME);
         });
 
         volume_down_button_.OnClick([this]() {
-            power_save_timer_->WakeUp();
+            NoteActivity();
             if (desktop_.Press(DeskKey::Next)) return;
             auto codec = GetAudioCodec();
             auto volume = codec->output_volume() - 10;
@@ -163,7 +188,7 @@ private:
         });
 
         volume_down_button_.OnLongPress([this]() {
-            power_save_timer_->WakeUp();
+            NoteActivity();
             GetAudioCodec()->SetOutputVolume(0);
             GetDisplay()->ShowNotification(Lang::Strings::MUTED);
         });
@@ -213,11 +238,15 @@ public:
         boot_button_(BOOT_BUTTON_GPIO),
         volume_up_button_(VOLUME_UP_BUTTON_GPIO),
         volume_down_button_(VOLUME_DOWN_BUTTON_GPIO) {
-        InitializePowerSaveTimer();
-        InitializePowerManager();
+        rtc_gpio_init(GPIO_NUM_21);
+        rtc_gpio_set_direction(GPIO_NUM_21, RTC_GPIO_MODE_OUTPUT_ONLY);
+        rtc_gpio_set_level(GPIO_NUM_21, 1);
+        power_manager_ = new PowerManager(GPIO_NUM_38);
         InitializeSpi();
         InitializeSt7789Display();
-        desktop_.Start(display_, [this]() { power_save_timer_->WakeUp(); });
+        NoteActivity();
+        desktop_.Start(display_, [this]() { NoteActivity(); },
+            [this](bool attention) { return UpdateStandby(attention); });
         const int orientation = Settings("desktop_screen").GetInt("rotation", 0);
         if (orientation > 0 && orientation < 4) ApplyRotation(orientation);
         InitializeButtons();
@@ -241,20 +270,15 @@ public:
     }
 
     virtual bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {
-        static bool last_discharging = false;
         charging = power_manager_->IsCharging();
         discharging = power_manager_->IsDischarging();
-        if (discharging != last_discharging) {
-            power_save_timer_->SetEnabled(discharging);
-            last_discharging = discharging;
-        }
         level = power_manager_->GetBatteryLevel();
         return true;
     }
 
     virtual void SetPowerSaveMode(bool enabled) override {
         if (!enabled) {
-            power_save_timer_->WakeUp();
+            NoteActivity();
         }
         WifiBoard::SetPowerSaveMode(enabled);
     }
