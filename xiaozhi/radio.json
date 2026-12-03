@@ -3,6 +3,24 @@
   "station": {
     "id": "story-quest",
     "name": "英文故事",
-    "url": "https://stream.rcs.revma.com/6m5ucmz3tm0uv?rp_source=1"
+    "url": "https://stream.rcs.revma.com/6m5ucmz3tm0uv?rp_source=1",
+    "episodes": [
+      {
+        "title": "The Tale of the Ancient Mushroom Kingdom",
+        "url": "https://omny.mc.tritondigital.com/OMNY_STORYQUEST_PODCAST_P/media/d/clips/289ceca7-bef3-48af-9f74-a4ba0095cab1/e50c88c5-ba65-4dda-97b5-abc900f1c59d/c3fde13b-7b4d-466b-bd88-b4e800e713fe/audio.mp3?utm_source=Podcast&in_playlist=37b81d29-f765-456d-8d36-abc900f24178"
+      },
+      {
+        "title": "The Bumblebee Pizza Delivery Company",
+        "url": "https://omny.mc.tritondigital.com/OMNY_STORYQUEST_PODCAST_P/media/d/clips/289ceca7-bef3-48af-9f74-a4ba0095cab1/e50c88c5-ba65-4dda-97b5-abc900f1c59d/71a3a683-0d75-4f8b-af07-b4e500eef127/audio.mp3?utm_source=Podcast&in_playlist=37b81d29-f765-456d-8d36-abc900f24178"
+      },
+      {
+        "title": "Robo-Dinosaur 3000",
+        "url": "https://omny.mc.tritondigital.com/OMNY_STORYQUEST_PODCAST_P/media/d/clips/289ceca7-bef3-48af-9f74-a4ba0095cab1/e50c88c5-ba65-4dda-97b5-abc900f1c59d/377f4af6-132b-4e4c-897a-b50400f8f5e9/audio.mp3?utm_source=Podcast&in_playlist=37b81d29-f765-456d-8d36-abc900f24178"
+      },
+      {
+        "title": "A Turtle Called Splash!",
+        "url": "https://omny.mc.tritondigital.com/OMNY_STORYQUEST_PODCAST_P/media/d/clips/289ceca7-bef3-48af-9f74-a4ba0095cab1/e50c88c5-ba65-4dda-97b5-abc900f1c59d/65525747-5f26-4f00-be2a-b4d300b938de/audio.mp3?utm_source=Podcast&in_playlist=37b81d29-f765-456d-8d36-abc900f24178"
+      }
+    ]
   }
 }
