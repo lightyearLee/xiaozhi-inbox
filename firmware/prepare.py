@@ -32,7 +32,8 @@ with (root / 'main/CMakeLists.txt').open('a') as f:
             '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/muse_faces.bgra" BINARY)\n'
             '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/ota_public.pem" TEXT)\n'
             'endif()\n')
-replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.14")')
+replace('main/idf_component.yml', '  espressif/esp_codec_dev:', '  espressif/esp_audio_codec: ==2.6.2\n  espressif/esp_codec_dev:')
+replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.15")')
 # Official activation and conversation provisioning continue; a stock OTA would replace this UI.
 app = root / 'main/application.cc'
 text = app.read_text()

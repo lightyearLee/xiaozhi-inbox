@@ -8,7 +8,7 @@ class AudioCodec;
 
 namespace StoryRadio {
 void Register();
-void UpdateEpisodes(std::vector<std::string> urls);
+void UpdateLiveSources(std::string aac, std::string mp3);
 bool Enabled();
 bool SetEnabled(bool enabled, bool voice = false);
 bool TakeVoiceHandoff();

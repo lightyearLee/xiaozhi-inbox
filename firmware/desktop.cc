@@ -316,17 +316,13 @@ void Desktop::Poll() {
         if (now >= next_radio && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
             next_radio = now + 3600;
             std::string raw;
-            if (get(radio_url, "Story Quest playlist", raw)) {
+            if (get(radio_url, "Story Quest live station", raw)) {
                 auto config = parse(raw);
                 const auto* station = field(config.get(), "station");
-                const auto* episodes = field(station, "episodes");
                 if (cJSON_GetNumberValue(field(config.get(), "version")) == 1 &&
-                    stringValue(field(station, "id")) == "story-quest" &&
-                    cJSON_IsArray(episodes) && cJSON_GetArraySize(episodes) <= 16) {
-                    std::vector<std::string> urls;
-                    const cJSON* episode;
-                    cJSON_ArrayForEach(episode, episodes) urls.push_back(stringValue(field(episode, "url")));
-                    StoryRadio::UpdateEpisodes(std::move(urls));
+                    stringValue(field(station, "id")) == "story-quest") {
+                    StoryRadio::UpdateLiveSources(stringValue(field(station, "live_aac")),
+                                                  stringValue(field(station, "url")));
                 }
             }
         }

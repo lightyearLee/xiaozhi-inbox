@@ -10,6 +10,7 @@
 #include "settings.h"
 #include "config.h"
 #include <atomic>
+#include <mutex>
 #include <esp_pm.h>
 #include "iot/thing_manager.h"
 #include "led/single_led.h"
@@ -46,6 +47,9 @@ private:
     int cpu_mhz_ = 0;
     uint32_t last_pm_error_ = 0;
     bool retry_pm_ = false;
+    bool last_radio_enabled_ = false;
+    bool wifi_save_requested_ = true;
+    std::mutex wifi_pm_mutex_;
 
     void NoteActivity() {
         last_activity_.store(lv_tick_get());
@@ -80,7 +84,13 @@ private:
         } else if (idle && !manual && battery && lv_tick_elaps(last_activity_.load()) >= 60000) {
             next = Screen::Dim;
         }
-        SetCpuFrequency(next == Screen::Off && !StoryRadio::Enabled() ? 160 : CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+        const bool radio_on = StoryRadio::Enabled();
+        if (last_radio_enabled_ != radio_on) {
+            std::lock_guard<std::mutex> lock(wifi_pm_mutex_);
+            WifiBoard::SetPowerSaveMode(wifi_save_requested_ && !radio_on);
+            last_radio_enabled_ = radio_on;
+        }
+        SetCpuFrequency(next == Screen::Off && !radio_on ? 160 : CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
         if (next != screen_) {
             if (next == Screen::Off || screen_ == Screen::Off) {
                 const esp_err_t err = esp_lcd_panel_disp_on_off(panel_, next != Screen::Off);
@@ -288,7 +298,9 @@ public:
         if (!enabled) {
             NoteActivity();
         }
-        WifiBoard::SetPowerSaveMode(enabled);
+        std::lock_guard<std::mutex> lock(wifi_pm_mutex_);
+        wifi_save_requested_ = enabled;
+        WifiBoard::SetPowerSaveMode(enabled && !StoryRadio::Enabled());
     }
 };
 
