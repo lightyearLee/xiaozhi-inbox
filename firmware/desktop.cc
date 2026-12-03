@@ -1,7 +1,7 @@
 #include "desktop.h"
 #include "desktop_ota.h"
 #include "story_radio.h"
-#include "lunar_date.h"
+#include "calendar_events.h"
 #include "application.h"
 #include <algorithm>
 #include <cmath>
@@ -472,7 +472,7 @@ void Desktop::UpdateClock(const tm& date, bool synced, const char* time) {
     char buf[64] = "等待校时";
     if (synced) snprintf(buf, sizeof(buf), "%d月%d日  周%s", date.tm_mon + 1, date.tm_mday, days[date.tm_wday]);
     lv_label_set_text(date_label_, buf);
-    lv_label_set_text(lunar_label_, synced ? lunar_calendar::Format(date).c_str() : "");
+    lv_label_set_text(lunar_label_, synced ? calendar_events::Format(date).c_str() : "");
     lv_label_set_text(time_label_, time);
     lv_label_set_text(weather_label_, weather_.c_str());
     lv_label_set_text(range_label_, weather_range_.c_str());

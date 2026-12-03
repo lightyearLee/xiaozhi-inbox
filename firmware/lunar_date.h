@@ -12,8 +12,9 @@ struct Year {
 };
 
 // Month lengths and Chinese New Year dates generated with lunar-python 1.4.9.
-constexpr int FirstYear = 2024;
+constexpr int FirstYear = 2023;
 constexpr Year Years[] = {
+    {0x15b2, 21, 2}, // 2023
     {0x06d2, 40, 0}, // 2024
     {0x0ea5, 28, 6}, // 2025
     {0x0725, 47, 0}, // 2026
@@ -93,32 +94,47 @@ constexpr Year Years[] = {
     {0x04ab, 39, 0}, // 2100
 };
 
-inline std::string Format(const std::tm& local) {
+struct Date {
+    int month = 0;
+    int day = 0;
+    int month_length = 0;
+    bool leap = false;
+};
+
+inline Date FromLocalDate(const std::tm& local) {
     int year = local.tm_year + 1900;
     if (year < FirstYear || year >= FirstYear + static_cast<int>(sizeof(Years) / sizeof(Year))) return {};
     int day = local.tm_yday;
     if (day < Years[year - FirstYear].new_year_yday) {
         if (--year < FirstYear) return {};
-        const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-        day += leap ? 366 : 365;
+        const bool leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        day += leap_year ? 366 : 365;
     }
     const Year& lunar = Years[year - FirstYear];
     day -= lunar.new_year_yday;
-    constexpr const char* months[]{"正月","二月","三月","四月","五月","六月","七月","八月","九月","十月","十一月","腊月"};
-    constexpr const char* days[]{"初一","初二","初三","初四","初五","初六","初七","初八","初九","初十",
-        "十一","十二","十三","十四","十五","十六","十七","十八","十九","二十",
-        "廿一","廿二","廿三","廿四","廿五","廿六","廿七","廿八","廿九","三十"};
     const int count = lunar.leap_month ? 13 : 12;
     for (int slot = 0; slot < count; ++slot) {
         const int length = 29 + ((lunar.long_months >> slot) & 1);
         if (day < length) {
             const bool after_regular = lunar.leap_month && slot >= lunar.leap_month;
-            const bool is_leap_month = after_regular && slot == lunar.leap_month;
-            return std::string(is_leap_month ? "农历闰" : "农历") +
-                   months[slot - (after_regular ? 1 : 0)] + days[day];
+            return {slot + 1 - (after_regular ? 1 : 0), day + 1, length,
+                    after_regular && slot == lunar.leap_month};
         }
         day -= length;
     }
     return {};
+}
+
+inline std::string Format(const Date& date, bool show_prefix = true) {
+    if (!date.month) return {};
+    constexpr const char* months[]{"正月","二月","三月","四月","五月","六月","七月","八月","九月","十月","十一月","腊月"};
+    constexpr const char* days[]{"初一","初二","初三","初四","初五","初六","初七","初八","初九","初十",
+        "十一","十二","十三","十四","十五","十六","十七","十八","十九","二十",
+        "廿一","廿二","廿三","廿四","廿五","廿六","廿七","廿八","廿九","三十"};
+    std::string result = show_prefix ? "农历" : "";
+    if (date.leap) result += "闰";
+    result += months[date.month - 1];
+    result += days[date.day - 1];
+    return result;
 }
 } // namespace lunar_calendar

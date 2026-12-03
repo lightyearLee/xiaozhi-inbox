@@ -10,7 +10,7 @@ board.mkdir(exist_ok=False)
 for name in ['config.h', 'power_manager.h']:
     shutil.copy(root / 'main/boards/xingzhi-cube-1.54tft-wifi' / name, board / name)
 for name in ['coolkit.cc', 'desktop.h', 'desktop.cc', 'reminder_tools.cc', 'clock_digits.c',
-             'lunar_date.h', 'desktop_ota.h', 'desktop_ota.cc', 'ota_public.pem', 'story_radio.h', 'story_radio.cc', 'minimp3.h', 'muse_display.h', 'muse_display.cc', 'muse_faces.bgra']:
+             'lunar_date.h', 'calendar_events.h', 'solar_term_dates.h', 'desktop_ota.h', 'desktop_ota.cc', 'ota_public.pem', 'story_radio.h', 'story_radio.cc', 'minimp3.h', 'muse_display.h', 'muse_display.cc', 'muse_faces.bgra']:
     shutil.copy(src / name, board / name)
 
 for asset in ['desk_alarm.p3', 'desk_message.p3']:
@@ -32,7 +32,7 @@ with (root / 'main/CMakeLists.txt').open('a') as f:
             '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/muse_faces.bgra" BINARY)\n'
             '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/ota_public.pem" TEXT)\n'
             'endif()\n')
-replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.11")')
+replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.12")')
 # Official activation and conversation provisioning continue; a stock OTA would replace this UI.
 app = root / 'main/application.cc'
 text = app.read_text()
