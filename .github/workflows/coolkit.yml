@@ -29,16 +29,44 @@ jobs:
           cd upstream
           idf.py -DIDF_TARGET=esp32s3 build
           mkdir ../images
-          cp build/xiaozhi.bin build/partition_table/partition-table.bin sdkconfig dependencies.lock ../images/
+          cp build/xiaozhi.bin build/bootloader/bootloader.bin build/partition_table/partition-table.bin sdkconfig dependencies.lock ../images/
           model=$(python -c 'import json; d=json.load(open("build/flasher_args.json")); print(next(path for addr,path in d["flash_files"].items() if int(addr,16)==0x10000))')
           cp "build/$model" ../images/srmodels.bin
           test "$(stat -c%s ../images/xiaozhi.bin)" -le 6291456
           test "$(stat -c%s ../images/srmodels.bin)" -le 983040
           grep -Fx CONFIG_BOARD_TYPE_COOLKIT_DESKTOP=y sdkconfig
           grep -Fx CONFIG_USE_AFE_WAKE_WORD=y sdkconfig
+          grep -Fx CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y sdkconfig
           cd ../images
           sha256sum *.bin > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: coolkit-desktop
           path: images/
+
+  stage-ota:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: coolkit-desktop
+          path: images
+      - run: |
+          cd images
+          sha256sum -c SHA256SUMS
+          version=$(python -c 'from pathlib import Path; print(Path("xiaozhi.bin").read_bytes()[48:80].split(bytes(1))[0].decode("ascii"))')
+          [[ "$version" =~ ^1[.]7[.]4-desktop[.][0-9]+$ ]]
+          revision=${version##*.}
+          if (( revision < 11 )); then exit 0; fi
+          digest=$(sha256sum xiaozhi.bin | cut -c1-16)
+          tag="coolkit-ota-$version-$digest"
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" xiaozhi.bin --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "CoolKit OTA candidate $version" --notes "OTA becomes available when the signed manifest is published." \
+              --prerelease --latest=false
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}

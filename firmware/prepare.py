@@ -10,7 +10,7 @@ board.mkdir(exist_ok=False)
 for name in ['config.h', 'power_manager.h']:
     shutil.copy(root / 'main/boards/xingzhi-cube-1.54tft-wifi' / name, board / name)
 for name in ['coolkit.cc', 'desktop.h', 'desktop.cc', 'reminder_tools.cc', 'clock_digits.c',
-             'lunar_date.h', 'story_radio.h', 'story_radio.cc', 'minimp3.h', 'muse_display.h', 'muse_display.cc', 'muse_faces.bgra']:
+             'lunar_date.h', 'desktop_ota.h', 'desktop_ota.cc', 'ota_public.pem', 'story_radio.h', 'story_radio.cc', 'minimp3.h', 'muse_display.h', 'muse_display.cc', 'muse_faces.bgra']:
     shutil.copy(src / name, board / name)
 
 for asset in ['desk_alarm.p3', 'desk_message.p3']:
@@ -30,8 +30,9 @@ replace('main/CMakeLists.txt', 'if(CONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI)\n',
 with (root / 'main/CMakeLists.txt').open('a') as f:
     f.write('\nif(CONFIG_BOARD_TYPE_COOLKIT_DESKTOP)\n'
             '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/muse_faces.bgra" BINARY)\n'
+            '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/ota_public.pem" TEXT)\n'
             'endif()\n')
-replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.10")')
+replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.11")')
 # Official activation and conversation provisioning continue; a stock OTA would replace this UI.
 app = root / 'main/application.cc'
 text = app.read_text()
@@ -127,3 +128,19 @@ replace('main/application.cc', '                        if (listening_mode_ == k
         """                        if (StoryRadio::TakeVoiceHandoff()) {
                             protocol_->CloseAudioChannel();
                         } else if (listening_mode_ == kListeningModeManualStop) {""")
+
+# Confirm a trial OTA boot only after the application has initialized audio and connected its protocol.
+ota_header = '#include "boards/coolkit-xz-02/desktop_ota.h"'
+replace('main/main.cc', '#include "application.h"', '#include "application.h"\n' + ota_header)
+replace('main/main.cc', '    Application::GetInstance().Start();',
+        '    DesktopOta::StartBootCheck();\n    Application::GetInstance().Start();')
+replace('main/application.cc', '#include "application.h"', '#include "application.h"\n' + ota_header)
+replace('main/application.cc', '        ota_.MarkCurrentVersionValid();\n', '')
+replace('main/application.cc', '    if (protocol_started) {\n',
+        '    if (protocol_started) {\n        DesktopOta::ConfirmBoot();\n')
+replace('main/application.cc', '        Schedule([this, &wake_word]() {',
+        """        Schedule([this, &wake_word]() {
+            if (DesktopOta::Installing()) {
+                wake_word_->StartDetection();
+                return;
+            }""")

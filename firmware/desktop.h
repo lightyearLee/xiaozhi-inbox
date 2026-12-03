@@ -6,14 +6,14 @@
 #include <mutex>
 #include <string>
 #include <vector>
-enum class DeskKey { Boot, Prev, Next, Calendar, List };
+enum class DeskKey { Boot, BootLong, Prev, Next, Calendar, List };
 struct DeskMessage { std::string id, title, text; };
 class Desktop {
 public:
     void Start(Display* display, std::function<void()> wake_display, std::function<bool(bool)> update_standby);
     bool Press(DeskKey key);
 private:
-    enum class Page { Home, Month, List, Detail };
+    enum class Page { Home, Month, Update, List, Detail };
     Display* display_ = nullptr;
     lv_obj_t* panel_ = nullptr;
     lv_obj_t* header_ = nullptr;

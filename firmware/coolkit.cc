@@ -130,6 +130,7 @@ private:
         boot_button_.OnLongPress([this]() {
             if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) return;
             NoteActivity();
+            if (desktop_.Press(DeskKey::BootLong)) return;
             if (!StoryRadio::SetEnabled(!StoryRadio::Enabled()))
                 GetDisplay()->ShowNotification("电台启动失败");
         });

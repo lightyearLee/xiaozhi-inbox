@@ -1,4 +1,5 @@
 #include "story_radio.h"
+#include "desktop_ota.h"
 #include "application.h"
 #include "audio_codec.h"
 #include "board.h"
@@ -38,7 +39,7 @@ TaskHandle_t worker = nullptr;
 std::string station_url = Station;
 
 bool CanPlay(unsigned session) {
-    return enabled && session == generation && !alarm &&
+    return enabled && session == generation && !alarm && !DesktopOta::Installing() &&
            Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
 }
 

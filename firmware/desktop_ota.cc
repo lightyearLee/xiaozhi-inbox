@@ -1,0 +1,316 @@
+#include "desktop_ota.h"
+
+#include <cJSON.h>
+#include <esp_app_desc.h>
+#include <esp_crt_bundle.h>
+#include <esp_http_client.h>
+#include <esp_log.h>
+#include <esp_ota_ops.h>
+#include <esp_system.h>
+#include <esp_timer.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <mbedtls/base64.h>
+#include <mbedtls/pk.h>
+#include <mbedtls/sha256.h>
+
+#include <array>
+#include <atomic>
+#include <charconv>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string_view>
+#include <type_traits>
+
+extern const unsigned char ota_public_start[] asm("_binary_ota_public_pem_start");
+extern const unsigned char ota_public_end[] asm("_binary_ota_public_pem_end");
+
+namespace DesktopOta {
+namespace {
+constexpr char Tag[] = "DesktopOTA";
+constexpr char ManifestUrl[] = "https://raw.githubusercontent.com/lightyearLee/xiaozhi-inbox/main/xiaozhi/firmware.json";
+constexpr char ReleaseBase[] = "https://github.com/lightyearLee/xiaozhi-inbox/releases/download/coolkit-ota-";
+constexpr std::string_view VersionPrefix = "1.7.4-desktop.";
+constexpr size_t SlotSize = 0x600000;
+
+struct Manifest {
+    std::string version;
+    std::string sha;
+    size_t bytes = 0;
+};
+
+using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
+std::mutex mutex;
+Manifest candidate;
+Status status;
+std::atomic<bool> installing{false};
+esp_timer_handle_t boot_check = nullptr;
+
+int Revision(std::string_view version) {
+    if (version.substr(0, VersionPrefix.size()) != VersionPrefix) return -1;
+    version.remove_prefix(VersionPrefix.size());
+    if (version.empty() || version.front() == '0') return -1;
+    int number = 0;
+    const auto [end, error] = std::from_chars(version.data(), version.data() + version.size(), number);
+    return error == std::errc{} && end == version.data() + version.size() && number > 0 ? number : -1;
+}
+
+const char* Field(const cJSON* object, const char* name) {
+    const auto* field = cJSON_GetObjectItemCaseSensitive(object, name);
+    return cJSON_IsString(field) ? field->valuestring : "";
+}
+
+bool VerifyManifest(const std::string& envelope, Manifest& manifest) {
+    Json json(cJSON_ParseWithOpts(envelope.c_str(), nullptr, true), cJSON_Delete);
+    const auto* payload = Field(json.get(), "payload");
+    const auto* signature = Field(json.get(), "signature");
+    std::array<unsigned char, 513> plain{};
+    std::array<unsigned char, 96> sig{};
+    size_t plain_size = 0, sig_size = 0;
+    if (mbedtls_base64_decode(plain.data(), plain.size() - 1, &plain_size,
+            reinterpret_cast<const unsigned char*>(payload), strlen(payload)) ||
+        mbedtls_base64_decode(sig.data(), sig.size(), &sig_size,
+            reinterpret_cast<const unsigned char*>(signature), strlen(signature)) ||
+        plain_size == 0 || sig_size == 0 || memchr(plain.data(), 0, plain_size)) return false;
+
+    std::array<unsigned char, 32> hash{};
+    mbedtls_pk_context key;
+    mbedtls_pk_init(&key);
+    const bool verified = mbedtls_sha256(plain.data(), plain_size, hash.data(), 0) == 0 &&
+        mbedtls_pk_parse_public_key(&key, ota_public_start, ota_public_end - ota_public_start) == 0 &&
+        mbedtls_pk_verify(&key, MBEDTLS_MD_SHA256, hash.data(), hash.size(), sig.data(), sig_size) == 0;
+    mbedtls_pk_free(&key);
+    if (!verified) return false;
+
+    Json body(cJSON_ParseWithOpts(reinterpret_cast<const char*>(plain.data()), nullptr, true), cJSON_Delete);
+    const auto* size = cJSON_GetObjectItemCaseSensitive(body.get(), "bytes");
+    if (strcmp(Field(body.get(), "board"), "coolkit-xz-02") ||
+        !cJSON_IsNumber(size) || size->valuedouble != size->valueint ||
+        size->valueint < 1024 || size->valueint > SlotSize) return false;
+    manifest = {Field(body.get(), "version"), Field(body.get(), "sha256"), static_cast<size_t>(size->valueint)};
+    return Revision(manifest.version) > 0 && manifest.sha.size() == 64 &&
+           manifest.sha.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+esp_err_t CollectManifest(esp_http_client_event_t* event) {
+    if (event->event_id != HTTP_EVENT_ON_DATA) return ESP_OK;
+    // Leave space for a signed envelope without allocating based on server headers.
+    auto& response = *static_cast<std::string*>(event->user_data);
+    if (response.size() > 2048) return ESP_FAIL;
+    if (event->data_len < 0 || static_cast<size_t>(event->data_len) > 2048 - response.size()) {
+        response.resize(2049);
+        return ESP_FAIL;
+    }
+    response.append(static_cast<const char*>(event->data), event->data_len);
+    return ESP_OK;
+}
+
+void CheckManifest() {
+    std::string response;
+    const esp_http_client_config_t config = {
+        .url = ManifestUrl,
+        .timeout_ms = 9000,
+        .disable_auto_redirect = true,
+        .event_handler = CollectManifest,
+        .user_data = &response,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+    };
+    auto client = esp_http_client_init(&config);
+    Manifest manifest;
+    std::string message = "无法读取版本";
+    bool ready = false;
+    if (client) {
+        const auto err = esp_http_client_perform(client);
+        const int http = esp_http_client_get_status_code(client);
+        if (err == ESP_OK && http == 200) {
+            if (response.size() <= 2048 && VerifyManifest(response, manifest)) {
+                if (Revision(manifest.version) > Revision(esp_app_get_description()->version)) {
+                    message = "发现新版\n" + manifest.version;
+                    ready = true;
+                } else message = "已是最新版";
+            } else message = "版本签名无效";
+        } else if (http == 404) message = "暂无可用更新";
+        esp_http_client_cleanup(client);
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (ready) candidate = std::move(manifest);
+        status = {std::move(message), ready, false};
+    }
+}
+
+std::string Hex(const unsigned char* digest) {
+    constexpr char Digits[] = "0123456789abcdef";
+    std::string hex(64, '0');
+    for (size_t i = 0; i < 32; ++i) {
+        hex[2*i] = Digits[digest[i] >> 4];
+        hex[2*i+1] = Digits[digest[i] & 15];
+    }
+    return hex;
+}
+
+esp_err_t WriteFirmware(const Manifest& manifest, const esp_partition_t* target,
+                        esp_http_client_handle_t client) {
+    if (esp_http_client_get_content_length(client) != static_cast<int64_t>(manifest.bytes))
+        return ESP_ERR_INVALID_SIZE;
+    auto buffer = std::make_unique<char[]>(4096);
+    // Verify the exact image before selecting it for boot. A partial write stays inactive.
+    esp_ota_handle_t handle;
+    auto err = esp_ota_begin(target, OTA_WITH_SEQUENTIAL_WRITES, &handle);
+    if (err != ESP_OK) return err;
+    mbedtls_sha256_context sha;
+    mbedtls_sha256_init(&sha);
+    if (mbedtls_sha256_starts(&sha, 0) != 0) err = ESP_FAIL;
+
+    const int64_t deadline = esp_timer_get_time() + 300LL * 1000000;
+    size_t done = 0;
+    unsigned previous_percent = 101;
+    while (err == ESP_OK && done < manifest.bytes && esp_timer_get_time() < deadline) {
+        const int n = esp_http_client_read(client, buffer.get(), 4096);
+        if (n <= 0 || static_cast<size_t>(n) > manifest.bytes - done ||
+            mbedtls_sha256_update(&sha, reinterpret_cast<const unsigned char*>(buffer.get()), n) != 0) {
+            err = ESP_FAIL;
+            break;
+        }
+        err = esp_ota_write(handle, buffer.get(), n);
+        done += n;
+        const unsigned percent = 100 * done / manifest.bytes;
+        if (percent != previous_percent) {
+            std::lock_guard<std::mutex> lock(mutex);
+            status.message = "更新中 " + std::to_string(percent) + "%";
+            previous_percent = percent;
+        }
+    }
+    std::array<unsigned char, 32> digest{};
+    if (err == ESP_OK && (done != manifest.bytes || !esp_http_client_is_complete_data_received(client) ||
+        mbedtls_sha256_finish(&sha, digest.data()) != 0 || Hex(digest.data()) != manifest.sha))
+        err = ESP_ERR_INVALID_CRC;
+    mbedtls_sha256_free(&sha);
+    if (err != ESP_OK) {
+        esp_ota_abort(handle);
+        return err;
+    }
+    err = esp_ota_end(handle);
+    if (err != ESP_OK) return err;
+    esp_app_desc_t desc{};
+    err = esp_ota_get_partition_description(target, &desc);
+    if (err != ESP_OK) return err;
+    if (strnlen(desc.version, sizeof(desc.version)) != manifest.version.size() ||
+        strncmp(desc.version, manifest.version.c_str(), sizeof(desc.version)) ||
+        strncmp(desc.project_name, "xiaozhi", sizeof(desc.project_name)))
+        return ESP_ERR_INVALID_ARG;
+    return esp_ota_set_boot_partition(target);
+}
+
+esp_err_t Download(const Manifest& manifest) {
+    const auto* target = esp_ota_get_next_update_partition(nullptr);
+    if (!target || target->size != SlotSize || manifest.bytes > target->size)
+        return ESP_ERR_INVALID_SIZE;
+    const std::string url = ReleaseBase + manifest.version + "-" + manifest.sha.substr(0, 16) + "/xiaozhi.bin";
+    const esp_http_client_config_t config = {
+        .url = url.c_str(),
+        .timeout_ms = 15000,
+        .disable_auto_redirect = true,
+        .buffer_size = 4096,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+    };
+    auto raw = esp_http_client_init(&config);
+    if (!raw) return ESP_ERR_NO_MEM;
+    std::unique_ptr<std::remove_pointer_t<esp_http_client_handle_t>, decltype(&esp_http_client_cleanup)>
+        client(raw, esp_http_client_cleanup);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        auto err = esp_http_client_open(raw, 0);
+        if (err != ESP_OK) return err;
+        if (esp_http_client_fetch_headers(raw) < 0) return ESP_FAIL;
+        const int code = esp_http_client_get_status_code(raw);
+        if (code == 200) return WriteFirmware(manifest, target, raw);
+        if (code != 301 && code != 302 && code != 303 && code != 307 && code != 308) return ESP_FAIL;
+
+        char location[3072];
+        err = esp_http_client_set_redirection(raw);
+        if (err != ESP_OK || esp_http_client_get_url(raw, location, sizeof(location)) != ESP_OK ||
+            std::string_view(location).substr(0, 8) != "https://") return ESP_FAIL;
+        esp_http_client_close(raw);
+    }
+    return ESP_FAIL;
+}
+
+void InstallFirmware() {
+    Manifest manifest;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        manifest = candidate;
+    }
+    const auto err = Download(manifest);
+    if (err == ESP_OK) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            status.message = "校验完成，正在重启";
+        }
+        vTaskDelay(pdMS_TO_TICKS(1500));
+        esp_restart();
+    }
+    ESP_LOGW(Tag, "Update failed: %s", esp_err_to_name(err));
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        status = {"更新失败\n可重新检查", false, false};
+        installing = false;
+    }
+}
+} // namespace
+
+bool Installing() { return installing.load(); }
+
+Status GetStatus() {
+    std::lock_guard<std::mutex> lock(mutex);
+    return status;
+}
+
+void Check() {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (status.busy) return;
+    status = {"正在检查更新", false, true};
+    if (xTaskCreate([](void*) { CheckManifest(); vTaskDelete(nullptr); }, "ota-check", 8192, nullptr, 3, nullptr) != pdPASS)
+        status = {"无法启动检查", false, false};
+}
+
+void Install() {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!status.ready || status.busy) return;
+    status = {"正在连接更新源", false, true};
+    installing = true;
+    if (xTaskCreate([](void*) { InstallFirmware(); vTaskDelete(nullptr); }, "ota-install", 10240, nullptr, 3, nullptr) != pdPASS) {
+        status = {"无法启动更新", false, false};
+        installing = false;
+    }
+}
+
+void StartBootCheck() {
+    esp_ota_img_states_t state;
+    if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) != ESP_OK ||
+        state != ESP_OTA_IMG_PENDING_VERIFY) return;
+    const esp_timer_create_args_t args = {
+        .callback = [](void*) {
+            ESP_LOGE(Tag, "Updated app did not become ready; restarting into rollback");
+            esp_restart();
+        },
+        .name = "ota-boot-check",
+    };
+    if (esp_timer_create(&args, &boot_check) == ESP_OK)
+        esp_timer_start_once(boot_check, 180ULL * 1000000);
+}
+
+void ConfirmBoot() {
+    if (!boot_check) return;
+    const auto err = esp_ota_mark_app_valid_cancel_rollback();
+    if (err != ESP_OK) {
+        ESP_LOGE(Tag, "Cannot confirm updated app: %s", esp_err_to_name(err));
+        return;
+    }
+    esp_timer_stop(boot_check);
+    esp_timer_delete(boot_check);
+    boot_check = nullptr;
+    ESP_LOGI(Tag, "Updated app boot confirmed");
+}
+} // namespace DesktopOta

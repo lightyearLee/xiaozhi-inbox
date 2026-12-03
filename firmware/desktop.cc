@@ -1,4 +1,5 @@
 #include "desktop.h"
+#include "desktop_ota.h"
 #include "story_radio.h"
 #include "lunar_date.h"
 #include "application.h"
@@ -158,7 +159,7 @@ bool Desktop::Merge(const std::string& raw){
     }
     if (pending_.size() > previous_pending) {
         inbox_chime_ = true;
-        page_ = Page::Home;
+        if (page_ != Page::Update) page_ = Page::Home;
         page_tick_ = lv_tick_get();
         ESP_LOGI("Reminders", "inbox received %u new", unsigned(pending_.size() - previous_pending));
     }
@@ -343,6 +344,21 @@ bool Desktop::Press(DeskKey key){
         return true;
     }
     if(Application::GetInstance().GetDeviceState()!=kDeviceStateIdle)return false;
+    if (DesktopOta::Installing()) return true;
+    if (page_ == Page::Update) {
+        if (key == DeskKey::Calendar || key == DeskKey::List) {
+            page_ = Page::Home;
+        } else if (key == DeskKey::Boot) {
+            if (DesktopOta::GetStatus().ready) DesktopOta::Install();
+            else DesktopOta::Check();
+        }
+        return true;
+    }
+    if (page_ == Page::Month && key == DeskKey::BootLong) {
+        page_ = Page::Update;
+        DesktopOta::Check();
+        return true;
+    }
     bool list=page_==Page::List||page_==Page::Detail;
     if(key==DeskKey::Calendar)page_=page_==Page::Month?Page::Home:Page::Month;
     else if(key==DeskKey::List)page_=list?Page::Home:Page::List;
@@ -489,7 +505,7 @@ void Desktop::Tick(){
     CheckReminders();
     const bool ringing = ringing_[0] || ringing_[1];
     StoryRadio::SetAlarm(ringing);
-    if (!update_standby_(ringing || !pending_.empty())) return;
+    if (!update_standby_(ringing || !pending_.empty() || page_ == Page::Update)) return;
     if (!ringing && Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
         lv_obj_add_flag(panel_, LV_OBJ_FLAG_HIDDEN);
         return;
@@ -506,8 +522,15 @@ void Desktop::Tick(){
         title = ringing_[0] ? "闹钟" : "倒计时";
         body = "时间到了";
         hint = "按 BOOT 停止";
+    } else if (page_ == Page::Update) {
+        const auto update = DesktopOta::GetStatus();
+        head = "固件更新";
+        title = update.ready ? "可以更新" : "桌面固件";
+        body = update.message;
+        hint = DesktopOta::Installing() ? "请保持供电" : update.busy ? "请稍等" :
+               update.ready ? "按 BOOT 安装" : "按 BOOT 检查";
     } else if(month){
-        head="月历";hint="双击音量＋返回";
+        head="月历";hint="长按 BOOT 查更新";
         if(synced){
             snprintf(buf,sizeof(buf),"%d 年 %d 月",local.tm_year+1900,local.tm_mon+1);head=buf;
             UpdateCalendar(local);
