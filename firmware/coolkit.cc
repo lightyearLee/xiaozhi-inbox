@@ -5,6 +5,7 @@
 #include "application.h"
 #include "button.h"
 #include "desktop.h"
+#include "story_radio.h"
 #include "muse_display.h"
 #include "settings.h"
 #include "config.h"
@@ -79,7 +80,7 @@ private:
         } else if (idle && !manual && battery && lv_tick_elaps(last_activity_.load()) >= 60000) {
             next = Screen::Dim;
         }
-        SetCpuFrequency(next == Screen::Off ? 160 : CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+        SetCpuFrequency(next == Screen::Off && !StoryRadio::Enabled() ? 160 : CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
         if (next != screen_) {
             if (next == Screen::Off || screen_ == Screen::Off) {
                 const esp_err_t err = esp_lcd_panel_disp_on_off(panel_, next != Screen::Off);
@@ -126,6 +127,12 @@ private:
     }
 
     void InitializeButtons() {
+        boot_button_.OnLongPress([this]() {
+            if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) return;
+            NoteActivity();
+            if (!StoryRadio::SetEnabled(!StoryRadio::Enabled()))
+                GetDisplay()->ShowNotification("电台启动失败");
+        });
         boot_button_.OnMultipleClick([this]() {
             NoteActivity();
             const bool enabled = !manual_standby_.load();

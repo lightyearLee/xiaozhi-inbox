@@ -1,4 +1,5 @@
 #include "desktop.h"
+#include "story_radio.h"
 #include "lunar_date.h"
 #include "application.h"
 #include <algorithm>
@@ -24,6 +25,7 @@ namespace {
 constexpr int InboxIntervalSeconds = 5 * 60;
 constexpr int WeatherIntervalSeconds = 60 * 60;
 constexpr char feed_url[] = "https://api.github.com/repos/lightyearLee/xiaozhi-inbox/contents/xiaozhi/message.json?ref=main";
+constexpr char radio_url[] = "https://api.github.com/repos/lightyearLee/xiaozhi-inbox/contents/xiaozhi/radio.json?ref=main";
 constexpr char sky_url[] = "https://api.open-meteo.com/v1/forecast?latitude=39.92&longitude=116.44"
     "&current=temperature_2m,weather_code,wind_speed_10m,wind_direction_10m"
     "&daily=temperature_2m_min,temperature_2m_max&wind_speed_unit=ms&timezone=Asia%2FShanghai&forecast_days=1";
@@ -72,7 +74,7 @@ bool get(const char* url, const char* service, std::string& out) {
     auto h=esp_http_client_init(&cfg);
     if (!h) return false;
     esp_http_client_set_header(h,"Accept-Encoding","identity");
-    if(url == feed_url) esp_http_client_set_header(h,"Accept","application/vnd.github.raw+json");
+    if(url == feed_url || url == radio_url) esp_http_client_set_header(h,"Accept","application/vnd.github.raw+json");
     const auto err=esp_http_client_perform(h);
     const int status=esp_http_client_get_status_code(h);
     esp_http_client_cleanup(h);
@@ -292,7 +294,7 @@ bool Desktop::RefreshAir() {
     return true;
 }
 void Desktop::Poll() {
-    int64_t next_inbox = 0, next_weather = 0, next_air = 0;
+    int64_t next_inbox = 0, next_weather = 0, next_air = 0, next_radio = 0;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(2000));
         wifi_ap_record_t ap{};
@@ -310,6 +312,17 @@ void Desktop::Poll() {
             next_weather = now + (RefreshWeather() ? WeatherIntervalSeconds : 300);
         }
         now = esp_timer_get_time() / 1000000;
+        if (now >= next_radio && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+            next_radio = now + 3600;
+            std::string raw;
+            if (get(radio_url, "Radio preset", raw)) {
+                auto config = parse(raw);
+                const auto* station = field(config.get(), "station");
+                if (cJSON_GetNumberValue(field(config.get(), "version")) == 1 &&
+                    stringValue(field(station, "id")) == "story-quest")
+                    StoryRadio::UpdateSource(stringValue(field(station, "url")));
+            }
+        }
         if (now >= next_air && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
             next_air = now + (RefreshAir() ? WeatherIntervalSeconds : 300);
         }
@@ -354,6 +367,7 @@ void Desktop::Start(Display* display, std::function<void()> wake_display, std::f
     update_standby_ = std::move(update_standby);
     display_=display;Restore();setenv("TZ","CST-8",1);tzset();
     RegisterReminders();
+    StoryRadio::Register();
     {
         DisplayLockGuard guard(display_);
         panel_=lv_obj_create(lv_screen_active());lv_obj_remove_style_all(panel_);
@@ -474,6 +488,7 @@ void Desktop::Tick(){
     if(!lock.owns_lock())return;
     CheckReminders();
     const bool ringing = ringing_[0] || ringing_[1];
+    StoryRadio::SetAlarm(ringing);
     if (!update_standby_(ringing || !pending_.empty())) return;
     if (!ringing && Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
         lv_obj_add_flag(panel_, LV_OBJ_FLAG_HIDDEN);
@@ -517,6 +532,11 @@ void Desktop::Tick(){
         for(size_t i=start;i<std::min(start+rows,lines.size());++i){if(i>start)body+='\n';body+=lines[i];}
         if (alert && pending_.size()>1) body+="\n下一条 "+wrap(pending_[1].title,7)[0];
         hint=alert?"BOOT 确认当前提醒":"BOOT 返回列表";
+    }else if(StoryRadio::Enabled()){
+        head = hm;
+        title = "英文故事";
+        body = std::string("Story Quest Radio\n") + StoryRadio::Status();
+        hint = "长按 BOOT 停止";
     }else{
         clock=hm;
         head=std::to_string(local.tm_year)+"/"+std::to_string(local.tm_yday);

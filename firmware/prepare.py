@@ -10,7 +10,7 @@ board.mkdir(exist_ok=False)
 for name in ['config.h', 'power_manager.h']:
     shutil.copy(root / 'main/boards/xingzhi-cube-1.54tft-wifi' / name, board / name)
 for name in ['coolkit.cc', 'desktop.h', 'desktop.cc', 'reminder_tools.cc', 'clock_digits.c',
-             'lunar_date.h', 'muse_display.h', 'muse_display.cc', 'muse_faces.bgra']:
+             'lunar_date.h', 'story_radio.h', 'story_radio.cc', 'minimp3.h', 'muse_display.h', 'muse_display.cc', 'muse_faces.bgra']:
     shutil.copy(src / name, board / name)
 
 for asset in ['desk_alarm.p3', 'desk_message.p3']:
@@ -31,7 +31,7 @@ with (root / 'main/CMakeLists.txt').open('a') as f:
     f.write('\nif(CONFIG_BOARD_TYPE_COOLKIT_DESKTOP)\n'
             '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/muse_faces.bgra" BINARY)\n'
             'endif()\n')
-replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.9")')
+replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.10")')
 # Official activation and conversation provisioning continue; a stock OTA would replace this UI.
 app = root / 'main/application.cc'
 text = app.read_text()
@@ -115,3 +115,15 @@ int NoAudioCodec::Write(const int16_t* data, int samples) {
 
 int NoAudioCodec::WriteAtVolume(const int16_t* data, int samples, int volume) {""")
 replace('main/audio_codecs/no_audio_codec.cc', 'pow(double(output_volume_) / 100.0', 'pow(double(volume) / 100.0')
+
+# Share one speaker between priority speech/alerts and the live radio.
+replace('main/application.cc', '#include "application.h"', '#include "application.h"\n#include "boards/coolkit-xz-02/story_radio.h"')
+replace('main/application.cc', """        if (packet.reminder_floor > 0) {
+            codec->OutputReminderData(pcm, packet.reminder_floor);
+        } else {
+            codec->OutputData(pcm);
+        }""", '        StoryRadio::OutputForeground(codec, pcm, packet.reminder_floor);')
+replace('main/application.cc', '                        if (listening_mode_ == kListeningModeManualStop) {',
+        """                        if (StoryRadio::TakeVoiceHandoff()) {
+                            protocol_->CloseAudioChannel();
+                        } else if (listening_mode_ == kListeningModeManualStop) {""")

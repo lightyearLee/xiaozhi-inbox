@@ -1,11 +1,12 @@
 # CoolKit XZ-02 小智桌面固件
 
-目标硬件为 AIXZ-01 V1.0.1（CoolKit XZ-02、ESP32-S3、16 MiB Flash、8 MiB PSRAM、ST7789 240 × 240）。桌面基于小智 1.7.4 的固定提交构建，工程版本为 `1.7.4-desktop.9`。设备通过小智官方接口完成激活和语音会话，定制版通过 USB 更新。
+目标硬件为 AIXZ-01 V1.0.1（CoolKit XZ-02、ESP32-S3、16 MiB Flash、8 MiB PSRAM、ST7789 240 × 240）。桌面基于小智 1.7.4 的固定提交构建，工程版本为 `1.7.4-desktop.10`。设备通过小智官方接口完成激活和语音会话，定制版通过 USB 更新。
 
 ## 实体键
 
 | 场景 | 操作 | 效果 |
 | --- | --- | --- |
+| 待机 | 长按 BOOT 约 1.5 秒 | 播放或停止英文故事电台 |
 | 任一已启动页面 | 三击 BOOT | 开关手动省电，重启后默认关闭 |
 | 任一已启动页面 | 双击 BOOT | 内容顺时针旋转 90°，四次一圈，重启保留方向 |
 | 时钟 | 双击音量＋ | 打开月历，高亮当天，20 秒后返回 |
@@ -32,3 +33,9 @@
 Actions 工作流在 ESP-IDF 5.4.2 容器内检出小智固定提交 `f8c9126442d50f0800bd291b19af9114832fe817`，应用 `prepare.py` 后构建 ESP32-S3 目标。产物包含应用 `xiaozhi.bin`、分区表 `partition-table.bin`、语音模型 `srmodels.bin`、构建配置、组件锁文件和各镜像的 SHA-256。
 
 应用需要安装到可启动的 OTA 槽，分区表对应 0x8000，模型对应 0x10000。安装前核对本机活动槽、备份与分区布局。原机两个 6 MiB 应用槽起始地址为 0x100000、0x700000；新增 deskstore 位于 0xd00000。应用文件单独写入空闲槽后，还需要切换启动槽才能运行。保留原机 bootloader 及原 NVS，完整恢复可使用设备自己的整片备份。
+
+## 英文故事
+
+说「播放英文故事」或在待机时长按 BOOT，即可收听 [Fun Kids Story Quest Radio](https://www.funkidslive.com/player/story-quest/)。说「停止电台」或在待机时再次长按可关闭。对话、闹钟和倒计时优先使用扬声器，恢复时从直播现场继续。电台支持三击熄屏收听，播放期间 CPU 使用 240 MHz。重启后默认关闭。
+
+设备内置官方 MP3 直播地址，并每小时从 main 分支的 `xiaozhi/radio.json` 读取更新。保留 `version: 1` 和 `station.id: "story-quest"`，更换 `station.url` 后在下一次连接生效。播放需要可直连电台的 Wi-Fi。解码使用 [minimp3](https://github.com/lieff/minimp3/tree/48e3a085f0e1a99446b34614e1e7f17f09dc2e82)，使用 CC0 许可。
