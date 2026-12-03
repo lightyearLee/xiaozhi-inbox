@@ -29,7 +29,18 @@ extern const unsigned char ota_public_end[] asm("_binary_ota_public_pem_end");
 namespace DesktopOta {
 namespace {
 constexpr char Tag[] = "DesktopOTA";
-constexpr char ManifestUrl[] = "https://raw.githubusercontent.com/lightyearLee/xiaozhi-inbox/main/xiaozhi/firmware.json";
+struct ManifestSource {
+    const char* name;
+    const char* url;
+    const char* accept;
+};
+
+constexpr ManifestSource ManifestSources[] = {
+    {"GitHub API", "https://api.github.com/repos/lightyearLee/xiaozhi-inbox/contents/xiaozhi/firmware.json?ref=main",
+     "application/vnd.github.raw+json"},
+    {"GitHub Raw", "https://raw.githubusercontent.com/lightyearLee/xiaozhi-inbox/main/xiaozhi/firmware.json",
+     "application/json"},
+};
 constexpr char ReleaseBase[] = "https://github.com/lightyearLee/xiaozhi-inbox/releases/download/coolkit-ota-";
 constexpr std::string_view VersionPrefix = "1.7.4-desktop.";
 constexpr size_t SlotSize = 0x600000;
@@ -106,38 +117,76 @@ esp_err_t CollectManifest(esp_http_client_event_t* event) {
     return ESP_OK;
 }
 
-void CheckManifest() {
+enum class FetchResult { Verified, Unavailable, Missing, Invalid };
+
+FetchResult FetchManifest(const ManifestSource& source, Manifest& manifest) {
     std::string response;
     const esp_http_client_config_t config = {
-        .url = ManifestUrl,
-        .timeout_ms = 9000,
+        .url = source.url,
+        .user_agent = "CoolKitDesktop-OTA/1.0",
+        .timeout_ms = 12000,
         .disable_auto_redirect = true,
         .event_handler = CollectManifest,
+        .buffer_size = 2048,
         .user_data = &response,
         .crt_bundle_attach = esp_crt_bundle_attach,
     };
     auto client = esp_http_client_init(&config);
+    if (!client) {
+        ESP_LOGW(Tag, "%s manifest: cannot allocate HTTP client", source.name);
+        return FetchResult::Unavailable;
+    }
+    esp_http_client_set_header(client, "Accept", source.accept);
+    esp_http_client_set_header(client, "Accept-Encoding", "identity");
+    const auto err = esp_http_client_perform(client);
+    const int http = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+    if (err != ESP_OK || (http != 200 && http != 404)) {
+        ESP_LOGW(Tag, "%s manifest: %s, HTTP %d", source.name, esp_err_to_name(err), http);
+        return FetchResult::Unavailable;
+    }
+    if (http == 404) return FetchResult::Missing;
+    if (response.size() > 2048 || !VerifyManifest(response, manifest)) {
+        ESP_LOGW(Tag, "%s manifest signature or contents invalid", source.name);
+        return FetchResult::Invalid;
+    }
+    ESP_LOGI(Tag, "%s manifest verified: %s", source.name, manifest.version.c_str());
+    return FetchResult::Verified;
+}
+
+void CheckManifest() {
+    const int running = Revision(esp_app_get_description()->version);
     Manifest manifest;
-    std::string message = "无法读取版本";
-    bool ready = false;
-    if (client) {
-        const auto err = esp_http_client_perform(client);
-        const int http = esp_http_client_get_status_code(client);
-        if (err == ESP_OK && http == 200) {
-            if (response.size() <= 2048 && VerifyManifest(response, manifest)) {
-                if (Revision(manifest.version) > Revision(esp_app_get_description()->version)) {
-                    message = "发现新版\n" + manifest.version;
-                    ready = true;
-                } else message = "已是最新版";
-            } else message = "版本签名无效";
-        } else if (http == 404) message = "暂无可用更新";
-        esp_http_client_cleanup(client);
+    bool verified = false, invalid = false, unavailable = false, ready = false;
+    for (const auto& source : ManifestSources) {
+        switch (FetchManifest(source, manifest)) {
+        case FetchResult::Verified:
+            verified = true;
+            ready = Revision(manifest.version) > running;
+            break;
+        case FetchResult::Invalid:
+            invalid = true;
+            break;
+        case FetchResult::Unavailable:
+            unavailable = true;
+            break;
+        case FetchResult::Missing:
+            break;
+        }
+        // A reachable endpoint can briefly serve a cached older manifest.
+        if (ready) break;
     }
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (ready) candidate = std::move(manifest);
-        status = {std::move(message), ready, false};
-    }
+
+    std::string message;
+    if (ready) message = "发现新版\n" + manifest.version;
+    else if (verified) message = "已是最新版";
+    else if (invalid) message = "版本签名无效";
+    else if (unavailable) message = "更新源连接失败";
+    else message = "暂无可用更新";
+
+    std::lock_guard<std::mutex> lock(mutex);
+    if (ready) candidate = std::move(manifest);
+    status = {std::move(message), ready, false};
 }
 
 std::string Hex(const unsigned char* digest) {
