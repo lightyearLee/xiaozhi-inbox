@@ -286,6 +286,8 @@ esp_err_t DownloadFrom(const Manifest& manifest, const esp_partition_t* target, 
             .disable_auto_redirect = true,
             .event_handler = CaptureRedirect,
             .buffer_size = 4096,
+            // The full signed CDN request line must fit in the separate TX buffer.
+            .buffer_size_tx = 4096,
             .user_data = &redirect,
             .crt_bundle_attach = esp_crt_bundle_attach,
         };
