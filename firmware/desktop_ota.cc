@@ -336,7 +336,7 @@ void Progress(const std::string& value) {
 enum class FileResult { Ok, Missing, Interrupted };
 
 FileResult FetchFile(const Manifest& manifest, const std::string& file, bool raw_host,
-                     uint8_t* output, size_t capacity, size_t& used) {
+                     uint8_t* output, size_t capacity, size_t& used, size_t committed = 0) {
     const std::string tag = "coolkit-files-" + manifest.sha.substr(0, 16);
     const std::string url = raw_host
         ? "https://raw.githubusercontent.com/lightyearLee/xiaozhi-inbox/" + tag + "/" + file
@@ -359,12 +359,23 @@ FileResult FetchFile(const Manifest& manifest, const std::string& file, bool raw
     if (http == 404) return FileResult::Missing;
     if (http != 200 || esp_http_client_get_content_length(raw) > static_cast<int64_t>(capacity))
         return FileResult::Interrupted;
+    const bool patch = file.compare(0, 5, "from-") == 0;
+    const auto start_us = esp_timer_get_time();
+    auto last_report = start_us;
     used = 0;
     while (used < capacity) {
         const int n = esp_http_client_read(raw, reinterpret_cast<char*>(output + used),
                                            std::min<size_t>(8192, capacity - used));
         if (n <= 0) break;
         used += n;
+        const auto now = esp_timer_get_time();
+        if (now - last_report >= 1000000) {
+            const size_t rate = uint64_t(used) * 1000000 / (now - start_us) / 1024;
+            const auto amount = patch ? std::to_string(used / 1024) + " KiB" :
+                std::to_string(committed * 100 / manifest.bytes) + "%";
+            Progress(std::string(patch ? "差分 " : "分块 ") + amount + "\n" + std::to_string(rate) + " KiB/s");
+            last_report = now;
+        }
         if (esp_http_client_is_complete_data_received(raw)) break;
     }
     // A chunked response may still have the final zero-length chunk to consume.
@@ -537,7 +548,7 @@ esp_err_t DownloadParts(const Manifest& manifest, const esp_partition_t* target,
         for (int attempt = 0; attempt < 6; ++attempt) {
             size_t n = 0;
             if (attempt) Progress("重试当前块 " + std::to_string(100 * pos / manifest.bytes) + "%");
-            auto result = FetchFile(manifest, file, attempt % 2, bytes.get(), required, n);
+            auto result = FetchFile(manifest, file, attempt % 2, bytes.get(), required, n, pos);
             if (result == FileResult::Ok && n == required) { received = true; break; }
             if (result == FileResult::Missing && attempt >= 1 && !pos) return ESP_ERR_NOT_FOUND;
             vTaskDelay(pdMS_TO_TICKS(350 * (attempt + 1)));
@@ -598,8 +609,10 @@ void InstallFirmware() {
         std::lock_guard<std::mutex> lock(mutex);
         manifest = candidate;
     }
+    const auto started_us = esp_timer_get_time();
     const auto err = Download(manifest);
     if (err == ESP_OK) {
+        ESP_LOGI(Tag, "OTA installation completed in %lld ms", (esp_timer_get_time() - started_us) / 1000);
         {
             std::lock_guard<std::mutex> lock(mutex);
             status.message = "校验完成，正在重启";

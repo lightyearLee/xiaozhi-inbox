@@ -1,6 +1,6 @@
 # CoolKit XZ-02 小智桌面固件
 
-目标硬件为 AIXZ-01 V1.0.1（CoolKit XZ-02、ESP32-S3、16 MiB Flash、8 MiB PSRAM、ST7789 240 × 240）。桌面基于小智 1.7.4 的固定提交构建，工程版本为 `1.7.4-desktop.18`。设备通过小智官方接口完成激活和语音会话，首次安装带无线更新的版本需要 USB。
+目标硬件为 AIXZ-01 V1.0.1（CoolKit XZ-02、ESP32-S3、16 MiB Flash、8 MiB PSRAM、ST7789 240 × 240）。桌面基于小智 1.7.4 的固定提交构建，工程版本为 `1.7.4-desktop.19`。设备通过小智官方接口完成激活和语音会话，首次安装带无线更新的版本需要 USB。
 
 ## 实体键
 
@@ -50,3 +50,4 @@ Actions 工作流在 ESP-IDF 5.4.2 容器内检出小智固定提交 `f8c9126442
 发布者先校验 GitHub Actions 产物，比对 GitHub release 上 `xiaozhi.bin` 的大小和 SHA-256，然后用 `sign_ota.py --asset-id`、已核对的资源 ID 和本机私钥签发清单，提交到 main 分支的 `xiaozhi/firmware.json`。设备优先通过 GitHub Contents API 用 HTTPS 读取清单，并在该地址不可用或未找到新版时检查 GitHub Raw。清单包含资源 ID 时，固件优先从 GitHub API 下载，失败后尝试 GitHub Releases 链接。分区或语音模型变化的版本需要 USB 安装。
 
 从第 18 版起，更新器优先在内存获取差分包，根据当前应用重建新版。没有匹配的差分包时，通过 GitHub Contents API 和 Raw 交替重试当前的 256 KiB 分块。每次安装均校验签名清单、目标版本和完整镜像的 SHA-256。每个完整分块写入后保存进度。断网或重启后，再次安装同一版会从最后完成的分块继续。发布工作流以目标哈希命名独立标签，保存完整分块，以及近期版本的可用差分包。
+第 19 版在传输期间显示当前请求的平均下载速度（KiB/s）。
