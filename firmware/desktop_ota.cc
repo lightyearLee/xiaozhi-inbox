@@ -333,6 +333,10 @@ void Progress(const std::string& value) {
     status.message = value;
 }
 
+unsigned ElapsedMs(int64_t start_us) {
+    return static_cast<unsigned>((esp_timer_get_time() - start_us) / 1000);
+}
+
 enum class FileResult { Ok, Missing, Interrupted };
 
 struct FileSource {
@@ -398,8 +402,8 @@ FileResult FetchFile(const Manifest& manifest, const std::string& file, const Fi
         ESP_LOGW(Tag, "%s interrupted %s after %u bytes", source.name, file.c_str(), unsigned(used));
         return FileResult::Interrupted;
     }
-    ESP_LOGI(Tag, "%s fetched %s: %u bytes in %lld ms", source.name, file.c_str(),
-             unsigned(used), (esp_timer_get_time() - start_us) / 1000);
+    ESP_LOGI(Tag, "%s fetched %s: %u bytes in %u ms", source.name, file.c_str(),
+             unsigned(used), ElapsedMs(start_us));
     return FileResult::Ok;
 }
 
@@ -476,10 +480,21 @@ esp_err_t ApplyPatch(const uint8_t* patch, size_t size, const Manifest& manifest
         return ESP_ERR_INVALID_SIZE;
     const auto* base = esp_ota_get_running_partition();
     if (!base) return ESP_FAIL;
+    const auto started_us = esp_timer_get_time();
     ImageWriter writer(manifest, target);
-    constexpr size_t batch = 8192;
-    std::unique_ptr<uint8_t[]> buffer(new(std::nothrow) uint8_t[batch]);
+    // Both OTA slots start on 64 KiB boundaries. Give the flash driver full
+    // aligned batches so it can issue a block erase for each batch.
+    constexpr size_t batch = 64 * 1024;
+    Psram buffer(static_cast<uint8_t*>(heap_caps_malloc(batch, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)), free);
     if (!buffer) return ESP_ERR_NO_MEM;
+    const void* mapped = nullptr;
+    esp_partition_mmap_handle_t mapping{};
+    if (esp_partition_mmap(base, 0, base->size, ESP_PARTITION_MMAP_DATA, &mapped, &mapping) != ESP_OK)
+        mapped = nullptr;
+    const auto release_mapping = [mapping](const uint8_t*) { esp_partition_munmap(mapping); };
+    std::unique_ptr<const uint8_t, decltype(release_mapping)> mapped_base(
+        static_cast<const uint8_t*>(mapped), release_mapping);
+
     size_t filled = 0, produced = 0;
     for (size_t pos = 8; pos < size;) {
         const auto op = patch[pos++];
@@ -501,10 +516,15 @@ esp_err_t ApplyPatch(const uint8_t* patch, size_t size, const Manifest& manifest
         produced += length;
         while (length) {
             const auto n = std::min<size_t>(length, batch - filled);
-            if (op == 1) {
-                auto err = esp_partition_read(base, offset, buffer.get() + filled, n);
+            auto* out = buffer.get() + filled;
+            if (op == 2) {
+                memcpy(out, patch + offset, n);
+            } else if (mapped_base) {
+                memcpy(out, mapped_base.get() + offset, n);
+            } else {
+                const auto err = esp_partition_read(base, offset, out, n);
                 if (err != ESP_OK) return err;
-            } else memcpy(buffer.get() + filled, patch + offset, n);
+            }
             filled += n;
             if (filled == batch) {
                 auto err = writer.Append(buffer.get(), filled);
@@ -519,7 +539,12 @@ esp_err_t ApplyPatch(const uint8_t* patch, size_t size, const Manifest& manifest
         const auto err = writer.Append(buffer.get(), filled);
         if (err != ESP_OK) return err;
     }
-    return writer.Finish();
+    mapped_base.reset();
+    ESP_LOGI(Tag, "Patched image written in %u ms", ElapsedMs(started_us));
+    const auto verify_us = esp_timer_get_time();
+    const auto err = writer.Finish();
+    if (err == ESP_OK) ESP_LOGI(Tag, "Patched image verified in %u ms", ElapsedMs(verify_us));
+    return err;
 }
 
 // One atomic NVS blob binds a completed, sector-aligned prefix to the image and slot.
@@ -638,7 +663,7 @@ void InstallFirmware() {
     const auto started_us = esp_timer_get_time();
     const auto err = Download(manifest);
     if (err == ESP_OK) {
-        ESP_LOGI(Tag, "OTA installation completed in %lld ms", (esp_timer_get_time() - started_us) / 1000);
+        ESP_LOGI(Tag, "OTA installation completed in %u ms", ElapsedMs(started_us));
         {
             std::lock_guard<std::mutex> lock(mutex);
             status.message = "校验完成，正在重启";
