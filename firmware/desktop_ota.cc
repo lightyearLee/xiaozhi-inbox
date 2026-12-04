@@ -335,12 +335,24 @@ void Progress(const std::string& value) {
 
 enum class FileResult { Ok, Missing, Interrupted };
 
-FileResult FetchFile(const Manifest& manifest, const std::string& file, bool raw_host,
+struct FileSource {
+    const char* name;
+    const char* base;
+    bool use_ref_query;
+};
+
+constexpr FileSource FileSources[] = {
+    {"jsDelivr", "https://cdn.jsdelivr.net/gh/lightyearLee/xiaozhi-inbox@", false},
+    {"GitHub API", "https://api.github.com/repos/lightyearLee/xiaozhi-inbox/contents/", true},
+    {"GitHub Raw", "https://raw.githubusercontent.com/lightyearLee/xiaozhi-inbox/", false},
+};
+constexpr size_t FileSourceCount = sizeof(FileSources) / sizeof(FileSources[0]);
+
+FileResult FetchFile(const Manifest& manifest, const std::string& file, const FileSource& source,
                      uint8_t* output, size_t capacity, size_t& used, size_t committed = 0) {
     const std::string tag = "coolkit-files-" + manifest.sha.substr(0, 16);
-    const std::string url = raw_host
-        ? "https://raw.githubusercontent.com/lightyearLee/xiaozhi-inbox/" + tag + "/" + file
-        : "https://api.github.com/repos/lightyearLee/xiaozhi-inbox/contents/" + file + "?ref=" + tag;
+    const std::string url = std::string(source.base) +
+        (source.use_ref_query ? file + "?ref=" + tag : tag + "/" + file);
     esp_http_client_config_t config{};
     config.url = url.c_str();
     config.user_agent = "CoolKitDesktop-OTA/2.0";
@@ -382,7 +394,13 @@ FileResult FetchFile(const Manifest& manifest, const std::string& file, bool raw
     char extra;
     if (used == capacity && !esp_http_client_is_complete_data_received(raw) &&
         esp_http_client_read(raw, &extra, 1) != 0) return FileResult::Interrupted;
-    return used && esp_http_client_is_complete_data_received(raw) ? FileResult::Ok : FileResult::Interrupted;
+    if (!used || !esp_http_client_is_complete_data_received(raw)) {
+        ESP_LOGW(Tag, "%s interrupted %s after %u bytes", source.name, file.c_str(), unsigned(used));
+        return FileResult::Interrupted;
+    }
+    ESP_LOGI(Tag, "%s fetched %s: %u bytes in %lld ms", source.name, file.c_str(),
+             unsigned(used), (esp_timer_get_time() - start_us) / 1000);
+    return FileResult::Ok;
 }
 
 class ImageWriter {
@@ -541,16 +559,24 @@ esp_err_t DownloadParts(const Manifest& manifest, const esp_partition_t* target,
     Psram bytes(static_cast<uint8_t*>(heap_caps_malloc(PartSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)), free);
     if (!bytes) return ESP_ERR_NO_MEM;
     ImageWriter writer(manifest, target, offset);
+    size_t preferred_source = 0;
     for (size_t pos = offset; pos < manifest.bytes; pos += PartSize) {
         const auto file = "part-" + std::to_string(pos / PartSize) + ".bin";
         const auto required = std::min(PartSize, manifest.bytes - pos);
         bool received = false;
-        for (int attempt = 0; attempt < 6; ++attempt) {
+        size_t missing = 0;
+        for (size_t attempt = 0; attempt < 2 * FileSourceCount; ++attempt) {
             size_t n = 0;
             if (attempt) Progress("重试当前块 " + std::to_string(100 * pos / manifest.bytes) + "%");
-            auto result = FetchFile(manifest, file, attempt % 2, bytes.get(), required, n, pos);
-            if (result == FileResult::Ok && n == required) { received = true; break; }
-            if (result == FileResult::Missing && attempt >= 1 && !pos) return ESP_ERR_NOT_FOUND;
+            const size_t source = (preferred_source + attempt) % FileSourceCount;
+            const auto result = FetchFile(manifest, file, FileSources[source], bytes.get(), required, n, pos);
+            if (result == FileResult::Ok && n == required) {
+                preferred_source = source;
+                received = true;
+                break;
+            }
+            if (!pos && attempt < FileSourceCount && result == FileResult::Missing &&
+                ++missing == FileSourceCount) return ESP_ERR_NOT_FOUND;
             vTaskDelay(pdMS_TO_TICKS(350 * (attempt + 1)));
         }
         if (!received) return ESP_ERR_HTTP_CONNECT;
@@ -569,9 +595,9 @@ esp_err_t TryPatch(const Manifest& manifest, const esp_partition_t* target) {
     if (!bytes) return ESP_ERR_NO_MEM;
     const auto file = "from-" + Hex(esp_app_get_description()->app_elf_sha256) + ".xzp";
     Progress("正在获取差分包");
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    for (const auto& source : FileSources) {
         size_t n = 0;
-        if (FetchFile(manifest, file, attempt != 0, bytes.get(), PatchLimit, n) == FileResult::Ok) {
+        if (FetchFile(manifest, file, source, bytes.get(), PatchLimit, n) == FileResult::Ok) {
             ESP_LOGI(Tag, "Applying %u patch bytes to reconstruct %u image bytes", unsigned(n), unsigned(manifest.bytes));
             return ApplyPatch(bytes.get(), n, manifest, target);
         }
