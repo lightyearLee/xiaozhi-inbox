@@ -14,6 +14,9 @@
 #include <mbedtls/pk.h>
 #include <mbedtls/sha256.h>
 
+#include <esp_heap_caps.h>
+#include <algorithm>
+#include <new>
 #include <array>
 #include <atomic>
 #include <charconv>
@@ -318,11 +321,225 @@ esp_err_t DownloadFrom(const Manifest& manifest, const esp_partition_t* target, 
     return ESP_ERR_HTTP_MAX_REDIRECT;
 }
 
+// These files live in a tag derived from the signed target digest. Contents API
+// serves them directly, independently of the Releases asset CDN.
+constexpr size_t PartSize = 256 * 1024;
+constexpr size_t PatchLimit = 1024 * 1024;
+using Psram = std::unique_ptr<uint8_t, decltype(&free)>;
+
+void Progress(const std::string& value) {
+    std::lock_guard<std::mutex> lock(mutex);
+    status.message = value;
+}
+
+enum class FileResult { Ok, Missing, Interrupted };
+
+FileResult FetchFile(const Manifest& manifest, const std::string& file, bool raw_host,
+                     uint8_t* output, size_t capacity, size_t& used) {
+    const std::string tag = "coolkit-files-" + manifest.sha.substr(0, 16);
+    const std::string url = raw_host
+        ? "https://raw.githubusercontent.com/lightyearLee/xiaozhi-inbox/" + tag + "/" + file
+        : "https://api.github.com/repos/lightyearLee/xiaozhi-inbox/contents/" + file + "?ref=" + tag;
+    esp_http_client_config_t config{};
+    config.url = url.c_str();
+    config.user_agent = "CoolKitDesktop-OTA/2.0";
+    config.timeout_ms = 12000;
+    config.buffer_size = 8192;
+    config.crt_bundle_attach = esp_crt_bundle_attach;
+    auto raw = esp_http_client_init(&config);
+    if (!raw) return FileResult::Interrupted;
+    std::unique_ptr<std::remove_pointer_t<esp_http_client_handle_t>, decltype(&esp_http_client_cleanup)>
+        client(raw, esp_http_client_cleanup);
+    esp_http_client_set_header(raw, "Accept", "application/vnd.github.raw+json");
+    esp_http_client_set_header(raw, "Accept-Encoding", "identity");
+    if (esp_http_client_open(raw, 0) != ESP_OK || esp_http_client_fetch_headers(raw) < 0)
+        return FileResult::Interrupted;
+    const int http = esp_http_client_get_status_code(raw);
+    if (http == 404) return FileResult::Missing;
+    if (http != 200 || esp_http_client_get_content_length(raw) > static_cast<int64_t>(capacity))
+        return FileResult::Interrupted;
+    used = 0;
+    while (used < capacity && !esp_http_client_is_complete_data_received(raw)) {
+        const int n = esp_http_client_read(raw, reinterpret_cast<char*>(output + used),
+                                           std::min<size_t>(8192, capacity - used));
+        if (n <= 0) break;
+        used += n;
+    }
+    // A chunked response may still have the final zero-length chunk to consume.
+    char extra;
+    if (used == capacity && !esp_http_client_is_complete_data_received(raw) &&
+        esp_http_client_read(raw, &extra, 1) != 0) return FileResult::Interrupted;
+    return used && esp_http_client_is_complete_data_received(raw) ? FileResult::Ok : FileResult::Interrupted;
+}
+
+class ImageWriter {
+public:
+    ImageWriter(const Manifest& manifest, const esp_partition_t* target)
+        : manifest_(manifest), target_(target) {}
+    ~ImageWriter() { if (open_) esp_ota_abort(handle_); }
+    esp_err_t Append(const uint8_t* data, size_t size) {
+        if (size > manifest_.bytes - done_) return ESP_ERR_INVALID_SIZE;
+        if (!open_) {
+            const auto err = esp_ota_begin(target_, OTA_WITH_SEQUENTIAL_WRITES, &handle_);
+            if (err != ESP_OK) return err;
+            open_ = true;
+        }
+        const auto err = esp_ota_write(handle_, data, size);
+        if (err == ESP_OK) {
+            done_ += size;
+            unsigned percent = 100 * done_ / manifest_.bytes;
+            if (percent != last_) {
+                Progress("更新中 " + std::to_string(percent) + "%");
+                last_ = percent;
+            }
+        }
+        return err;
+    }
+    esp_err_t Finish() {
+        if (done_ != manifest_.bytes || !open_) return ESP_ERR_INVALID_SIZE;
+        open_ = false;
+        auto err = esp_ota_end(handle_);
+        if (err != ESP_OK) return err;
+        // Hash exactly the signed application length from flash before selecting it.
+        mbedtls_sha256_context sha;
+        mbedtls_sha256_init(&sha);
+        std::array<unsigned char, 32> digest{};
+        std::unique_ptr<uint8_t[]> buffer(new(std::nothrow) uint8_t[8192]);
+        if (!buffer || mbedtls_sha256_starts(&sha, 0) != 0) err = ESP_FAIL;
+        for (size_t pos = 0; err == ESP_OK && pos < done_; pos += 8192) {
+            size_t n = std::min<size_t>(8192, done_ - pos);
+            err = esp_partition_read(target_, pos, buffer.get(), n);
+            if (err == ESP_OK && mbedtls_sha256_update(&sha, buffer.get(), n)) err = ESP_FAIL;
+        }
+        if (err == ESP_OK && (mbedtls_sha256_finish(&sha, digest.data()) || Hex(digest.data()) != manifest_.sha))
+            err = ESP_ERR_INVALID_CRC;
+        mbedtls_sha256_free(&sha);
+        if (err != ESP_OK) return err;
+        esp_app_desc_t desc{};
+        err = esp_ota_get_partition_description(target_, &desc);
+        if (err != ESP_OK) return err;
+        if (strnlen(desc.version, sizeof(desc.version)) != manifest_.version.size() ||
+            strncmp(desc.version, manifest_.version.c_str(), sizeof(desc.version)) ||
+            strncmp(desc.project_name, "xiaozhi", sizeof(desc.project_name))) return ESP_ERR_INVALID_ARG;
+        return esp_ota_set_boot_partition(target_);
+    }
+private:
+    const Manifest& manifest_;
+    const esp_partition_t* target_;
+    esp_ota_handle_t handle_{};
+    bool open_ = false;
+    size_t done_ = 0;
+    unsigned last_ = 101;
+};
+
+uint32_t Read32(const uint8_t* data) {
+    uint32_t value;
+    memcpy(&value, data, sizeof(value)); // ESP32-S3 is little-endian.
+    return value;
+}
+
+esp_err_t ApplyPatch(const uint8_t* patch, size_t size, const Manifest& manifest,
+                     const esp_partition_t* target) {
+    if (size < 8 || memcmp(patch, "XZP1", 4) || Read32(patch + 4) != manifest.bytes)
+        return ESP_ERR_INVALID_SIZE;
+    const auto* base = esp_ota_get_running_partition();
+    if (!base) return ESP_FAIL;
+    ImageWriter writer(manifest, target);
+    constexpr size_t batch = 8192;
+    std::unique_ptr<uint8_t[]> buffer(new(std::nothrow) uint8_t[batch]);
+    if (!buffer) return ESP_ERR_NO_MEM;
+    size_t filled = 0, produced = 0;
+    for (size_t pos = 8; pos < size;) {
+        const auto op = patch[pos++];
+        if (size - pos < 4) return ESP_ERR_INVALID_SIZE;
+        uint32_t length = Read32(patch + pos);
+        pos += 4;
+        size_t offset = 0;
+        if (op == 1) {
+            offset = length;
+            if (size - pos < 4) return ESP_ERR_INVALID_SIZE;
+            length = Read32(patch + pos);
+            pos += 4;
+            if (offset > base->size || length > base->size - offset) return ESP_ERR_INVALID_SIZE;
+        } else if (op == 2 && length <= size - pos) {
+            offset = pos;
+            pos += length;
+        } else return ESP_ERR_INVALID_SIZE;
+        if (!length || length > manifest.bytes - produced) return ESP_ERR_INVALID_SIZE;
+        produced += length;
+        while (length) {
+            const auto n = std::min<size_t>(length, batch - filled);
+            if (op == 1) {
+                auto err = esp_partition_read(base, offset, buffer.get() + filled, n);
+                if (err != ESP_OK) return err;
+            } else memcpy(buffer.get() + filled, patch + offset, n);
+            filled += n;
+            if (filled == batch) {
+                auto err = writer.Append(buffer.get(), filled);
+                if (err != ESP_OK) return err;
+                filled = 0;
+            }
+            offset += n;
+            length -= n;
+        }
+    }
+    if (filled) {
+        const auto err = writer.Append(buffer.get(), filled);
+        if (err != ESP_OK) return err;
+    }
+    return writer.Finish();
+}
+
+esp_err_t DownloadParts(const Manifest& manifest, const esp_partition_t* target, bool& started) {
+    Psram bytes(static_cast<uint8_t*>(heap_caps_malloc(PartSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)), free);
+    if (!bytes) return ESP_ERR_NO_MEM;
+    ImageWriter writer(manifest, target);
+    for (size_t pos = 0; pos < manifest.bytes; pos += PartSize) {
+        const auto file = "part-" + std::to_string(pos / PartSize) + ".bin";
+        const auto required = std::min(PartSize, manifest.bytes - pos);
+        bool received = false;
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            size_t n = 0;
+            if (attempt) Progress("重试当前块 " + std::to_string(100 * pos / manifest.bytes) + "%");
+            auto result = FetchFile(manifest, file, attempt % 2, bytes.get(), required, n);
+            if (result == FileResult::Ok && n == required) { received = true; break; }
+            if (result == FileResult::Missing && attempt >= 1 && !pos) return ESP_ERR_NOT_FOUND;
+            vTaskDelay(pdMS_TO_TICKS(350 * (attempt + 1)));
+        }
+        if (!received) return ESP_ERR_HTTP_CONNECT;
+        auto err = writer.Append(bytes.get(), required);
+        if (err != ESP_OK) return err;
+        started = true;
+    }
+    return writer.Finish();
+}
+
+esp_err_t TryPatch(const Manifest& manifest, const esp_partition_t* target) {
+    Psram bytes(static_cast<uint8_t*>(heap_caps_malloc(PatchLimit, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)), free);
+    if (!bytes) return ESP_ERR_NO_MEM;
+    const auto file = "from-" + Hex(esp_app_get_description()->app_elf_sha256) + ".xzp";
+    Progress("正在获取差分包");
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        size_t n = 0;
+        if (FetchFile(manifest, file, attempt != 0, bytes.get(), PatchLimit, n) == FileResult::Ok) {
+            ESP_LOGI(Tag, "Applying %u patch bytes to reconstruct %u image bytes", unsigned(n), unsigned(manifest.bytes));
+            return ApplyPatch(bytes.get(), n, manifest, target);
+        }
+    }
+    return ESP_ERR_NOT_FOUND;
+}
+
 esp_err_t Download(const Manifest& manifest) {
     const auto* target = esp_ota_get_next_update_partition(nullptr);
     if (!target || target->size != SlotSize || manifest.bytes > target->size)
         return ESP_ERR_INVALID_SIZE;
 
+    if (TryPatch(manifest, target) == ESP_OK) return ESP_OK;
+    Progress("正在分块更新");
+    bool started = false;
+    const auto parts = DownloadParts(manifest, target, started);
+    if (parts == ESP_OK || started) return parts;
+    Progress("正在连接完整固件");
     if (!manifest.asset_id.empty()) {
         const auto err = DownloadFrom(manifest, target, AssetApiBase + manifest.asset_id, true);
         if (err == ESP_OK) return err;

@@ -50,6 +50,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: coolkit-desktop
@@ -61,6 +64,8 @@ jobs:
           [[ "$version" =~ ^1[.]7[.]4-desktop[.][0-9]+$ ]]
           revision=${version##*.}
           if (( revision < 11 )); then exit 0; fi
+          gh auth setup-git
+          python ../firmware/stage_ota.py xiaozhi.bin "$GITHUB_REPOSITORY"
           digest=$(sha256sum xiaozhi.bin | cut -c1-16)
           tag="coolkit-ota-$version-$digest"
           if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then

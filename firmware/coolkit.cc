@@ -5,6 +5,7 @@
 #include "application.h"
 #include "button.h"
 #include "desktop.h"
+#include "desktop_ota.h"
 #include "story_radio.h"
 #include "muse_display.h"
 #include "settings.h"
@@ -47,7 +48,7 @@ private:
     int cpu_mhz_ = 0;
     uint32_t last_pm_error_ = 0;
     bool retry_pm_ = false;
-    bool last_radio_enabled_ = false;
+    bool last_fast_network_ = false;
     bool wifi_save_requested_ = true;
     std::mutex wifi_pm_mutex_;
 
@@ -84,13 +85,13 @@ private:
         } else if (idle && !manual && battery && lv_tick_elaps(last_activity_.load()) >= 60000) {
             next = Screen::Dim;
         }
-        const bool radio_on = StoryRadio::Enabled();
-        if (last_radio_enabled_ != radio_on) {
+        const bool fast_network = StoryRadio::Enabled() || DesktopOta::Installing();
+        if (last_fast_network_ != fast_network) {
             std::lock_guard<std::mutex> lock(wifi_pm_mutex_);
-            WifiBoard::SetPowerSaveMode(wifi_save_requested_ && !radio_on);
-            last_radio_enabled_ = radio_on;
+            WifiBoard::SetPowerSaveMode(wifi_save_requested_ && !fast_network);
+            last_fast_network_ = fast_network;
         }
-        SetCpuFrequency(next == Screen::Off && !radio_on ? 160 : CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+        SetCpuFrequency(next == Screen::Off && !fast_network ? 160 : CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
         if (next != screen_) {
             if (next == Screen::Off || screen_ == Screen::Off) {
                 const esp_err_t err = esp_lcd_panel_disp_on_off(panel_, next != Screen::Off);
@@ -300,7 +301,7 @@ public:
         }
         std::lock_guard<std::mutex> lock(wifi_pm_mutex_);
         wifi_save_requested_ = enabled;
-        WifiBoard::SetPowerSaveMode(enabled && !StoryRadio::Enabled());
+        WifiBoard::SetPowerSaveMode(enabled && !StoryRadio::Enabled() && !DesktopOta::Installing());
     }
 };
 
