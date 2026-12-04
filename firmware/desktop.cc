@@ -29,7 +29,7 @@ constexpr char feed_url[] = "https://api.github.com/repos/lightyearLee/xiaozhi-i
 constexpr char radio_url[] = "https://api.github.com/repos/lightyearLee/xiaozhi-inbox/contents/xiaozhi/radio.json?ref=main";
 constexpr char sky_url[] = "https://api.open-meteo.com/v1/forecast?latitude=39.92&longitude=116.44"
     "&current=temperature_2m,weather_code,wind_speed_10m,wind_direction_10m"
-    "&daily=temperature_2m_min,temperature_2m_max&wind_speed_unit=ms&timezone=Asia%2FShanghai&forecast_days=1";
+    "&daily=weather_code,temperature_2m_min,temperature_2m_max&wind_speed_unit=ms&timezone=Asia%2FShanghai&forecast_days=2";
 constexpr char air_url[] = "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=39.92&longitude=116.44"
     "&current=us_aqi&timezone=Asia%2FShanghai&forecast_days=1";
 
@@ -183,105 +183,181 @@ std::string windText(double speed, const cJSON* direction) {
     return from + std::to_string(force) + "级";
 }
 
-struct WeatherReading {
-    std::string text, stamp, range, wind;
+std::string forecastTime(time_t value, bool utc, const char* format) {
+    tm parts{};
+    char text[32]{};
+    if (utc) gmtime_r(&value, &parts);
+    else localtime_r(&value, &parts);
+    strftime(text, sizeof(text), format, &parts);
+    return text;
+}
+
+time_t nextMidnight(tm local) {
+    ++local.tm_mday;
+    local.tm_hour = local.tm_min = local.tm_sec = 0;
+    return mktime(&local);
+}
+
+bool validTemperature(const cJSON* item) {
+    return cJSON_IsNumber(item) && item->valuedouble >= -100 && item->valuedouble <= 70;
+}
+
+std::string temperatureRange(double low, double high) {
+    return std::to_string(lround(low)) + " ~ " + std::to_string(lround(high)) + "°C";
+}
+
+struct ForecastDay {
+    std::string date, condition, range;
 };
 
-bool readOpenMeteo(WeatherReading& w) {
-    std::string raw;
-    if (!get(sky_url, "Weather", raw)) return false;
+struct WeatherReading {
+    std::string text, stamp, range, wind;
+    ForecastDay tomorrow;
+};
+
+bool readOpenMeteo(const std::string& raw, time_t now, const std::string& today,
+                   const std::string& tomorrow, WeatherReading& w) {
     auto j = parse(raw);
-    auto current = field(j.get(), "current");
-    auto t = field(current, "temperature_2m"), code = field(current, "weather_code");
-    auto stamp = stringValue(field(current, "time"));
-    if (!cJSON_IsNumber(t) || !cJSON_IsNumber(code) || stamp.size() < 16) return false;
-    time_t now = time(nullptr);
-    if (now >= 1735689600) {
-        char oldest[20], newest[20];
-        tm at{};
-        time_t limit = now - 2*3600;
-        localtime_r(&limit, &at); strftime(oldest,sizeof(oldest),"%Y-%m-%dT%H:%M",&at);
-        limit = now + 30*60;
-        localtime_r(&limit, &at); strftime(newest,sizeof(newest),"%Y-%m-%dT%H:%M",&at);
-        if (stamp.substr(0,16) < oldest || stamp.substr(0,16) > newest) {
-            ESP_LOGW("Desktop","Discarding stale forecast timestamp %.16s",stamp.c_str());
-            return false;
+    const auto* current = field(j.get(), "current");
+    const auto* temp = field(current, "temperature_2m");
+    const auto* code = field(current, "weather_code");
+    const auto stamp = stringValue(field(current, "time")).substr(0, 16);
+    if (!validTemperature(temp) || !cJSON_IsNumber(code) || stamp.size() != 16) return false;
+    if (stamp < forecastTime(now - 2*3600, false, "%Y-%m-%dT%H:%M") ||
+        stamp > forecastTime(now + 30*60, false, "%Y-%m-%dT%H:%M")) {
+        ESP_LOGW("Desktop", "Discarding stale forecast timestamp %.16s", stamp.c_str());
+        return false;
+    }
+    w.text = std::string(sky(code->valueint)) + " " + std::to_string(lround(temp->valuedouble)) + "°C";
+    w.stamp = stamp;
+    const auto* daily = field(j.get(), "daily");
+    const auto* dates = field(daily, "time");
+    for (int i = 0; i < cJSON_GetArraySize(dates); ++i) {
+        const auto day = stringValue(cJSON_GetArrayItem(dates, i));
+        if (day != today && day != tomorrow) continue;
+        const auto* low = cJSON_GetArrayItem(field(daily, "temperature_2m_min"), i);
+        const auto* high = cJSON_GetArrayItem(field(daily, "temperature_2m_max"), i);
+        if (!validTemperature(low) || !validTemperature(high) || low->valuedouble > high->valuedouble) continue;
+        auto range = temperatureRange(low->valuedouble, high->valuedouble);
+        if (day == today) {
+            w.range = std::move(range);
+        } else {
+            const auto* condition = cJSON_GetArrayItem(field(daily, "weather_code"), i);
+            if (cJSON_IsNumber(condition) && condition->valueint >= 0 && condition->valueint <= 99)
+                w.tomorrow = {day, sky(condition->valueint), std::move(range)};
         }
     }
-    w.text = std::string(sky(code->valueint)) + " " + std::to_string(lround(t->valuedouble)) + "°C";
-    w.stamp = stamp;
-    auto daily = field(j.get(), "daily");
-    auto low = cJSON_GetArrayItem(field(daily,"temperature_2m_min"),0);
-    auto high = cJSON_GetArrayItem(field(daily,"temperature_2m_max"),0);
-    if (cJSON_IsNumber(low) && cJSON_IsNumber(high))
-        w.range = std::to_string(lround(low->valuedouble))+" ~ "+std::to_string(lround(high->valuedouble))+"°C";
-    auto speed = field(current, "wind_speed_10m");
+    const auto* speed = field(current, "wind_speed_10m");
     if (cJSON_IsNumber(speed) && speed->valuedouble >= 0)
-        w.wind = windText(speed->valuedouble, field(current,"wind_direction_10m"));
+        w.wind = windText(speed->valuedouble, field(current, "wind_direction_10m"));
     return true;
 }
 
-bool readMetNorway(WeatherReading& w) {
-    std::string raw;
-    if (!get("https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=39.92&lon=116.44", "MET Norway", raw)) return false;
-    // The full forecast spans several days. Parse one hourly entry at a time to bound heap use.
-    auto key = raw.find("\"timeseries\"");
-    auto start = key == std::string::npos ? key : raw.find('[',key);
-    if (start == std::string::npos) return false;
-    time_t now = time(nullptr);
-    tm utc{}, local{};
-    gmtime_r(&now, &utc);
-    char hour[24]; strftime(hour,sizeof(hour),"%Y-%m-%dT%H:00:00Z",&utc);
+int metSky(const cJSON* data) {
+    const auto code = stringValue(field(field(field(data, "next_1_hours"), "summary"), "symbol_code"));
+    if (code.empty()) return -1;
+    if (code.find("thunder") != std::string::npos) return 95;
+    if (code.find("snow") != std::string::npos || code.find("sleet") != std::string::npos) return 71;
+    if (code.find("rain") != std::string::npos) return 61;
+    if (code == "fog") return 45;
+    if (code == "cloudy") return 3;
+    return code.find("clearsky") == 0 ? 0 : 2;
+}
+
+void readMetNorway(const std::string& raw, time_t now, time_t midnight, const std::string& tomorrow,
+                   WeatherReading& w) {
+    // Parse one hourly entry at a time so the full multi-day JSON tree never occupies the heap.
+    const auto key = raw.find("\"timeseries\"");
+    const auto start = key == std::string::npos ? key : raw.find('[', key);
+    if (start == std::string::npos) return;
+
+    constexpr auto utcFormat = "%Y-%m-%dT%H:00:00Z";
+    const auto hour = forecastTime(now, true, utcFormat);
+    const auto first = forecastTime(midnight, true, utcFormat);
+    const auto noon = forecastTime(midnight + 12*3600, true, utcFormat);
+    const auto after = forecastTime(midnight + 24*3600, true, utcFormat);
     const char* cursor = raw.c_str() + start + 1;
-    for (int i=0; i<24; ++i) {
+    double low = 70, high = -100;
+    int samples = 0, tomorrow_code = -1;
+    std::string last_hour;
+    for (int i = 0; i < 72; ++i) {
         const char* end = nullptr;
-        Json entry(cJSON_ParseWithOpts(cursor,&end,false),cJSON_Delete);
-        if (!entry || !end || end <= cursor) return false;
-        const auto stamp = stringValue(field(entry.get(),"time"));
-        if (stamp == hour) {
-            auto data = field(entry.get(),"data");
-            auto details = field(field(data,"instant"),"details");
-            auto temp = field(details,"air_temperature");
-            if (!cJSON_IsNumber(temp)) return false;
-            const auto code = stringValue(field(field(field(data,"next_1_hours"),"summary"),"symbol_code"));
-            const char* name = code.find("thunder")!=std::string::npos ? "雷雨" :
-                code.find("snow")!=std::string::npos || code.find("sleet")!=std::string::npos ? "雪" :
-                code.find("rain")!=std::string::npos ? "雨" : code=="fog" ? "雾" :
-                code=="cloudy" ? "阴" : code.find("clearsky")==0 ? "晴" : code.empty() ? "" : "少云";
-            w.text = std::string(name) + " " + std::to_string(lround(temp->valuedouble)) + "°C";
-            auto speed = field(details,"wind_speed");
-            if (cJSON_IsNumber(speed) && speed->valuedouble >= 0)
-                w.wind = windText(speed->valuedouble,field(details,"wind_from_direction"));
-            localtime_r(&now,&local);
-            char local_hour[20]; strftime(local_hour,sizeof(local_hour),"%Y-%m-%dT%H:00",&local);
-            w.stamp = local_hour;
-            return true;
+        Json entry(cJSON_ParseWithOpts(cursor, &end, false), cJSON_Delete);
+        if (!entry || !end || end <= cursor) break;
+        const auto stamp = stringValue(field(entry.get(), "time"));
+        if (stamp >= after) break;
+        const auto* data = field(entry.get(), "data");
+        const auto* details = field(field(data, "instant"), "details");
+        const auto* temp = field(details, "air_temperature");
+        if (validTemperature(temp)) {
+            if (stamp == hour) {
+                const auto code = metSky(data);
+                w.text = code >= 0 ? std::string(sky(code)) + " " : "";
+                w.text += std::to_string(lround(temp->valuedouble)) + "°C";
+                w.stamp = forecastTime(now, false, "%Y-%m-%dT%H:00");
+                const auto* speed = field(details, "wind_speed");
+                if (cJSON_IsNumber(speed) && speed->valuedouble >= 0)
+                    w.wind = windText(speed->valuedouble, field(details, "wind_from_direction"));
+            } else if (stamp >= first && stamp > last_hour) {
+                last_hour = stamp;
+                low = std::min(low, temp->valuedouble);
+                high = std::max(high, temp->valuedouble);
+                ++samples;
+                const auto code = metSky(data);
+                // Mention precipitation or fog if expected. Otherwise use local midday.
+                if (code >= 0 && (tomorrow_code < 0 || (code >= 45 && code > tomorrow_code) ||
+                                  (stamp == noon && tomorrow_code < 45)))
+                    tomorrow_code = code;
+            }
         }
-        if (stamp > hour) return false;
-        while (*end && static_cast<unsigned char>(*end)<=32) ++end;
-        if (*end!=',') return false;
-        cursor=end+1;
+        while (*end && static_cast<unsigned char>(*end) <= 32) ++end;
+        if (*end != ',') break;
+        cursor = end + 1;
     }
-    return false;
+    if (samples == 24 && tomorrow_code >= 0)
+        w.tomorrow = {tomorrow, sky(tomorrow_code), temperatureRange(low, high)};
 }
 }
 
 bool Desktop::RefreshWeather() {
+    const time_t now = time(nullptr);
+    if (now < 1735689600) return false;
+    tm local{};
+    localtime_r(&now, &local);
+    const time_t midnight = nextMidnight(local);
+    const auto today = forecastTime(now, false, "%Y-%m-%d");
+    const auto tomorrow = forecastTime(midnight, false, "%Y-%m-%d");
+    std::string raw;
     WeatherReading w;
-    const bool primary = readOpenMeteo(w);
-    if (!primary && !readMetNorway(w)) {
-        ESP_LOGW("Desktop","Weather unavailable; retaining previous reading and retrying in 5 minutes");
-        return false;
+    const bool primary = get(sky_url, "Weather", raw) && readOpenMeteo(raw, now, today, tomorrow, w);
+    if (!primary || w.tomorrow.date.empty()) {
+        raw.clear();
+        if (get("https://api.met.no/weatherapi/locationforecast/2.0/compact?lat=39.92&lon=116.44", "MET Norway", raw)) {
+            WeatherReading fallback;
+            readMetNorway(raw, now, midnight, tomorrow, fallback);
+            if (!primary) w = std::move(fallback);
+            else w.tomorrow = std::move(fallback.tomorrow);
+        }
     }
+
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto day = w.stamp.substr(0,10);
-    if (!w.range.empty() || day != weather_day_) weather_range_ = w.range.empty() ? "--" : w.range;
-    weather_day_ = day;
-    weather_ = std::move(w.text);
-    weather_time_ = w.stamp.substr(11,5);
-    wind_ = w.wind.empty() ? "--" : w.wind;
-    ESP_LOGI("Desktop","Weather updated via %s: %s %s",primary ? "Open-Meteo" : "MET Norway",w.stamp.c_str(),weather_.c_str());
-    return true;
+    if (!w.stamp.empty()) {
+        if (!w.range.empty() || today != weather_day_) weather_range_ = w.range.empty() ? "--" : std::move(w.range);
+        weather_day_ = today;
+        weather_ = std::move(w.text);
+        weather_time_ = w.stamp.substr(11, 5);
+        wind_ = w.wind.empty() ? "--" : std::move(w.wind);
+        ESP_LOGI("Desktop", "Weather updated via %s: %s %s",
+                 primary ? "Open-Meteo" : "MET Norway", w.stamp.c_str(), weather_.c_str());
+    }
+    if (!w.tomorrow.date.empty()) {
+        tomorrow_day_ = std::move(w.tomorrow.date);
+        tomorrow_weather_ = std::move(w.tomorrow.condition);
+        tomorrow_range_ = std::move(w.tomorrow.range);
+        ESP_LOGI("Desktop", "Tomorrow %s: %s %s", tomorrow_day_.c_str(),
+                 tomorrow_weather_.c_str(), tomorrow_range_.c_str());
+    }
+    return !w.stamp.empty() && tomorrow_day_ == tomorrow;
 }
 
 bool Desktop::RefreshAir() {
@@ -296,6 +372,7 @@ bool Desktop::RefreshAir() {
 }
 void Desktop::Poll() {
     int64_t next_inbox = 0, next_weather = 0, next_air = 0, next_radio = 0;
+    int last_local_day = -1;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(2000));
         wifi_ap_record_t ap{};
@@ -309,6 +386,14 @@ void Desktop::Poll() {
             if (get(feed_url, "Inbox", raw)) Merge(raw);
         }
         now = esp_timer_get_time() / 1000000;
+        const time_t wall_time = time(nullptr);
+        tm local{};
+        localtime_r(&wall_time, &local);
+        const int local_day = local.tm_year * 366 + local.tm_yday;
+        if (last_local_day != local_day) {
+            last_local_day = local_day;
+            next_weather = now;
+        }
         if (now >= next_weather && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
             next_weather = now + (RefreshWeather() ? WeatherIntervalSeconds : 300);
         }
@@ -451,23 +536,25 @@ void Desktop::BuildClock() {
     lv_obj_set_size(band, 240, 118);
     lv_obj_set_style_bg_color(band, lv_color_hex(ink), 0);
     lv_obj_set_style_bg_opa(band, LV_OPA_COVER, 0);
-    lv_label_set_text(label(band, 13, 9, 100, 25, cream, &font_puhui_20_4), "北京朝阳");
-    weather_label_ = label(band, 111, 9, 116, 25, cream, &font_puhui_20_4);
-    range_label_ = label(band, 111, 38, 116, 19, dim, &lv_font_montserrat_14);
-    weather_time_label_ = label(band, 13, 38, 100, 19, dim, &lv_font_montserrat_14);
-    lv_obj_set_style_text_align(weather_label_, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_set_style_text_align(range_label_, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_text(label(band, 13, 1, 120, 25, cream, &font_puhui_20_4), "北京朝阳");
+    weather_time_label_ = label(band, 155, 6, 72, 18, dim, &lv_font_montserrat_14);
+    lv_obj_set_style_text_align(weather_time_label_, LV_TEXT_ALIGN_RIGHT, 0);
+
+    lv_label_set_text(label(band, 13, 28, 100, 24, dim, &font_puhui_20_4), "今日");
+    lv_label_set_text(label(band, 129, 28, 98, 24, dim, &font_puhui_20_4), "明日");
+    weather_label_ = label(band, 13, 50, 105, 25, cream, &font_puhui_20_4);
+    tomorrow_weather_label_ = label(band, 129, 50, 98, 25, cream, &font_puhui_20_4);
+    range_label_ = label(band, 13, 74, 105, 19, dim, &lv_font_montserrat_14);
+    tomorrow_range_label_ = label(band, 129, 74, 98, 19, dim, &lv_font_montserrat_14);
 
     auto divider = lv_obj_create(band);
     lv_obj_remove_style_all(divider);
-    lv_obj_set_pos(divider, 13, 64);
+    lv_obj_set_pos(divider, 13, 94);
     lv_obj_set_size(divider, 214, 1);
     lv_obj_set_style_bg_opa(divider, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(divider, lv_color_hex(0x53615c), 0);
-    lv_label_set_text(label(band, 13, 73, 100, 18, dim, &lv_font_montserrat_14), "US AQI");
-    air_label_ = label(band, 13, 91, 100, 25, amber, &font_puhui_20_4);
-    lv_label_set_text(label(band, 129, 70, 98, 25, dim, &font_puhui_20_4), "风力");
-    wind_label_ = label(band, 129, 91, 98, 25, cream, &font_puhui_20_4);
+    lv_obj_set_style_bg_color(divider, lv_color_hex(muted), 0);
+    air_label_ = label(band, 13, 98, 108, 19, amber, &lv_font_montserrat_14);
+    wind_label_ = label(band, 129, 96, 98, 22, cream, &font_puhui_20_4);
 }
 void Desktop::UpdateClock(const tm& date, bool synced, const char* time) {
     constexpr const char* days[] = {"日","一","二","三","四","五","六"};
@@ -479,7 +566,10 @@ void Desktop::UpdateClock(const tm& date, bool synced, const char* time) {
     lv_label_set_text(weather_label_, weather_.c_str());
     lv_label_set_text(range_label_, weather_range_.c_str());
     lv_label_set_text(weather_time_label_, weather_time_.c_str());
-    lv_label_set_text(air_label_, air_quality_.c_str());
+    const bool have_tomorrow = synced && tomorrow_day_ == forecastTime(nextMidnight(date), false, "%Y-%m-%d");
+    lv_label_set_text(tomorrow_weather_label_, have_tomorrow ? tomorrow_weather_.c_str() : "待更新");
+    lv_label_set_text(tomorrow_range_label_, have_tomorrow ? tomorrow_range_.c_str() : "--");
+    lv_label_set_text(air_label_, ("US AQI " + air_quality_).c_str());
     lv_label_set_text(wind_label_, wind_.c_str());
 }
 void Desktop::UpdateCalendar(const tm& date) {
@@ -566,7 +656,7 @@ void Desktop::Tick(){
         clock=hm;
         head=std::to_string(local.tm_year)+"/"+std::to_string(local.tm_yday);
         body=weather_;
-        hint=weather_range_+"\n"+weather_time_+"\n"+air_quality_+"\n"+wind_;
+        hint=weather_range_+"\n"+weather_time_+"\n"+air_quality_+"\n"+wind_+"\n"+tomorrow_day_+"\n"+tomorrow_weather_+"\n"+tomorrow_range_;
     }
     std::string render=head+'\n'+title+'\n'+body+'\n'+hint+'\n'+clock;
     lv_obj_remove_flag(panel_,LV_OBJ_FLAG_HIDDEN);

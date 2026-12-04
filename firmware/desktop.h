@@ -23,6 +23,7 @@ private:
     lv_obj_t* face_ = nullptr;
     lv_obj_t *lunar_label_, *date_label_, *time_label_, *weather_label_, *range_label_;
     lv_obj_t *air_label_, *wind_label_, *weather_time_label_;
+    lv_obj_t *tomorrow_weather_label_, *tomorrow_range_label_;
     void BuildClock();
     void UpdateClock(const tm& date, bool synced, const char* time);
     lv_obj_t* calendar_ = nullptr;
@@ -36,6 +37,7 @@ private:
     std::vector<std::string> acknowledged_;
     std::string selection_, weather_ = "等待天气", weather_range_ = "--", last_render_;
     std::string wind_ = "--", air_quality_ = "--", weather_time_, weather_day_;
+    std::string tomorrow_day_, tomorrow_weather_, tomorrow_range_;
     bool have_snapshot_ = false, storage_ = false;
     std::function<void()> wake_display_;
     std::function<bool(bool)> update_standby_;
