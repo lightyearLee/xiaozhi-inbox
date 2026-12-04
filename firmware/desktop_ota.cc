@@ -15,6 +15,7 @@
 #include <mbedtls/sha256.h>
 
 #include <esp_heap_caps.h>
+#include <nvs.h>
 #include <algorithm>
 #include <new>
 #include <array>
@@ -359,11 +360,12 @@ FileResult FetchFile(const Manifest& manifest, const std::string& file, bool raw
     if (http != 200 || esp_http_client_get_content_length(raw) > static_cast<int64_t>(capacity))
         return FileResult::Interrupted;
     used = 0;
-    while (used < capacity && !esp_http_client_is_complete_data_received(raw)) {
+    while (used < capacity) {
         const int n = esp_http_client_read(raw, reinterpret_cast<char*>(output + used),
                                            std::min<size_t>(8192, capacity - used));
         if (n <= 0) break;
         used += n;
+        if (esp_http_client_is_complete_data_received(raw)) break;
     }
     // A chunked response may still have the final zero-length chunk to consume.
     char extra;
@@ -374,13 +376,14 @@ FileResult FetchFile(const Manifest& manifest, const std::string& file, bool raw
 
 class ImageWriter {
 public:
-    ImageWriter(const Manifest& manifest, const esp_partition_t* target)
-        : manifest_(manifest), target_(target) {}
+    ImageWriter(const Manifest& manifest, const esp_partition_t* target, size_t offset = 0)
+        : manifest_(manifest), target_(target), done_(offset) {}
     ~ImageWriter() { if (open_) esp_ota_abort(handle_); }
     esp_err_t Append(const uint8_t* data, size_t size) {
         if (size > manifest_.bytes - done_) return ESP_ERR_INVALID_SIZE;
         if (!open_) {
-            const auto err = esp_ota_begin(target_, OTA_WITH_SEQUENTIAL_WRITES, &handle_);
+            const auto err = done_ ? esp_ota_resume(target_, OTA_WITH_SEQUENTIAL_WRITES, done_, &handle_)
+                                   : esp_ota_begin(target_, OTA_WITH_SEQUENTIAL_WRITES, &handle_);
             if (err != ESP_OK) return err;
             open_ = true;
         }
@@ -490,11 +493,44 @@ esp_err_t ApplyPatch(const uint8_t* patch, size_t size, const Manifest& manifest
     return writer.Finish();
 }
 
-esp_err_t DownloadParts(const Manifest& manifest, const esp_partition_t* target, bool& started) {
+// One atomic NVS blob binds a completed, sector-aligned prefix to the image and slot.
+struct ResumePoint {
+    char digest[65]{};
+    uint32_t slot = 0, offset = 0;
+};
+
+void SavePoint(const Manifest& manifest, uint32_t slot, uint32_t offset) {
+    nvs_handle_t nvs;
+    if (nvs_open_from_partition("deskstore", "desktop_ota", NVS_READWRITE, &nvs) != ESP_OK) return;
+    ResumePoint point{};
+    memcpy(point.digest, manifest.sha.c_str(), sizeof(point.digest));
+    point.slot = slot;
+    point.offset = offset;
+    auto err = offset ? nvs_set_blob(nvs, "prefix", &point, sizeof(point)) : nvs_erase_key(nvs, "prefix");
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) ESP_LOGW(Tag, "Checkpoint: %s", esp_err_to_name(err));
+}
+
+size_t LoadPoint(const Manifest& manifest, uint32_t slot) {
+    nvs_handle_t nvs;
+    if (nvs_open_from_partition("deskstore", "desktop_ota", NVS_READONLY, &nvs) != ESP_OK) return 0;
+    ResumePoint point{};
+    size_t len = sizeof(point);
+    const auto err = nvs_get_blob(nvs, "prefix", &point, &len);
+    nvs_close(nvs);
+    if (err == ESP_OK && len == sizeof(point) && point.slot == slot &&
+        !memcmp(point.digest, manifest.sha.c_str(), sizeof(point.digest)) &&
+        point.offset < manifest.bytes && point.offset % PartSize == 0) return point.offset;
+    if (err != ESP_ERR_NVS_NOT_FOUND) SavePoint(manifest, slot, 0);
+    return 0;
+}
+
+esp_err_t DownloadParts(const Manifest& manifest, const esp_partition_t* target, size_t offset, bool& started) {
     Psram bytes(static_cast<uint8_t*>(heap_caps_malloc(PartSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)), free);
     if (!bytes) return ESP_ERR_NO_MEM;
-    ImageWriter writer(manifest, target);
-    for (size_t pos = 0; pos < manifest.bytes; pos += PartSize) {
+    ImageWriter writer(manifest, target, offset);
+    for (size_t pos = offset; pos < manifest.bytes; pos += PartSize) {
         const auto file = "part-" + std::to_string(pos / PartSize) + ".bin";
         const auto required = std::min(PartSize, manifest.bytes - pos);
         bool received = false;
@@ -510,8 +546,11 @@ esp_err_t DownloadParts(const Manifest& manifest, const esp_partition_t* target,
         auto err = writer.Append(bytes.get(), required);
         if (err != ESP_OK) return err;
         started = true;
+        if (pos + required < manifest.bytes) SavePoint(manifest, target->address, pos + required);
     }
-    return writer.Finish();
+    const auto err = writer.Finish();
+    SavePoint(manifest, target->address, 0);
+    return err;
 }
 
 esp_err_t TryPatch(const Manifest& manifest, const esp_partition_t* target) {
@@ -534,10 +573,11 @@ esp_err_t Download(const Manifest& manifest) {
     if (!target || target->size != SlotSize || manifest.bytes > target->size)
         return ESP_ERR_INVALID_SIZE;
 
-    if (TryPatch(manifest, target) == ESP_OK) return ESP_OK;
+    const size_t offset = LoadPoint(manifest, target->address);
+    if (!offset && TryPatch(manifest, target) == ESP_OK) return ESP_OK;
     Progress("正在分块更新");
-    bool started = false;
-    const auto parts = DownloadParts(manifest, target, started);
+    bool started = offset != 0;
+    const auto parts = DownloadParts(manifest, target, offset, started);
     if (parts == ESP_OK || started) return parts;
     Progress("正在连接完整固件");
     if (!manifest.asset_id.empty()) {
