@@ -543,6 +543,8 @@ void Desktop::BuildClock() {
     date_width_with_percent_ = percent_right - percent_width - label_gap - ClockDateX;
     date_label_ = label(face_, ClockDateX, 0, ClockDateWidth, 25, muted, &font_puhui_20_4);
     lv_obj_set_style_text_align(date_label_, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_letter_space(date_label_, 0, 0);
+    lv_obj_set_style_text_letter_space(battery_percent_, 0, 0);
     lunar_label_ = label(face_, 0, 24, 240, 26, muted, &font_puhui_20_4);
     lv_obj_set_style_text_align(lunar_label_, LV_TEXT_ALIGN_CENTER, 0);
     time_label_ = label(face_, 0, 50, 240, 60, ink, &clock_digits);
@@ -604,6 +606,10 @@ void Desktop::UpdateClockHeader(const tm& date, bool synced) {
                 char compact[64];
                 snprintf(compact, sizeof(compact), "%d月%d日周%s",
                          date.tm_mon + 1, date.tm_mday, days[date.tm_wday]);
+                if (!fits(compact)) {
+                    snprintf(compact, sizeof(compact), "%d/%d 周%s",
+                             date.tm_mon + 1, date.tm_mday, days[date.tm_wday]);
+                }
                 if (fits(compact)) {
                     snprintf(date_text, sizeof(date_text), "%s", compact);
                     clock_battery_fits_ = true;
