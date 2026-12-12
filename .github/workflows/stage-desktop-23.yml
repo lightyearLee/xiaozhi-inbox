@@ -1,0 +1,47 @@
+name: Stage verified CoolKit desktop.23
+on:
+  push:
+    branches: [firmware/clock-battery-percent]
+    paths: ['.github/workflows/stage-desktop-23.yml']
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish-candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b26d67f0f7016a386bcf36ff9994f289cbf27ae7
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 48959957116
+          name: coolkit-desktop
+          path: images
+      - name: Verify the exact app, stage patches and check all published bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd images
+          sha256sum -c SHA256SUMS
+          expected=6a198e92ee5c5cec4e5574284b6d507d9c8641d7a106693ce2bd44dca3e83b5c
+          echo "$expected  xiaozhi.bin" | sha256sum -c
+          gh auth setup-git
+          python ../firmware/stage_ota.py xiaozhi.bin "$GITHUB_REPOSITORY"
+          git clone -q --depth=1 --branch coolkit-files-6a198e92ee5c5cec "https://github.com/$GITHUB_REPOSITORY.git" parts
+          for i in {0..17}; do cat "parts/part-$i.bin"; done > assembled.bin
+          cmp xiaozhi.bin assembled.bin
+          gh release download coolkit-ota-1.7.4-desktop.22-a48c63ff09319a4f -p xiaozhi.bin -O old.bin --repo "$GITHUB_REPOSITORY"
+          echo "a48c63ff09319a4f0d06fc49129a085a5de4fb16e73ba44470893b26c91ffb62  old.bin" | sha256sum -c
+          python ../firmware/make_ota_patch.py old.bin xiaozhi.bin reference.xzp
+          cmp reference.xzp parts/from-dd691896308e990fffdf7d5cead96d25d93d0035d14c10569efcaafd03868c84.xzp
+          tag=coolkit-ota-1.7.4-desktop.23-6a198e92ee5c5cec
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" xiaozhi.bin --repo "$GITHUB_REPOSITORY" --target b26d67f0f7016a386bcf36ff9994f289cbf27ae7 --title "CoolKit OTA 1.7.4-desktop.23" --notes "Clock battery percentage for AIXZ-01. Install via signed desktop OTA." --prerelease --latest=false
+          fi
+          gh release download "$tag" -p xiaozhi.bin -O uploaded.bin --repo "$GITHUB_REPOSITORY"
+          cmp xiaozhi.bin uploaded.bin
