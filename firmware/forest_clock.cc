@@ -129,6 +129,7 @@ void ForestClock::Build(lv_obj_t* parent) {
     Text(clock_,11,122,20,FONT_AWESOME_LOCATION,Cream,&font_awesome_20_4);
     Text(clock_,33,120,88,"北京朝阳",Cream,&font_puhui_20_4,LV_TEXT_ALIGN_LEFT);
     stamp_ = Text(clock_,127,124,98,"",Cream,&lv_font_montserrat_14,LV_TEXT_ALIGN_RIGHT);
+    reminder_ = Text(clock_,127,124,98,"",Mint,&lv_font_montserrat_14,LV_TEXT_ALIGN_RIGHT);
     auto rule = Panel(clock_,119,149,1,44,Cream);
     lv_obj_set_style_bg_opa(rule,LV_OPA_50,0);
     for (int i=0; i<2; ++i) {
@@ -261,7 +262,7 @@ void ForestClock::Weather(const tm& date, time_t now, const DeskForecast& w) {
 }
 
 void ForestClock::Show(const tm& date, bool synced, time_t now, const DeskForecast& w,
-                       bool month, int battery, bool charging) {
+                       bool month, int battery, bool charging, const std::string& reminder) {
     Visible(root_,true);
     Battery(battery,charging);
     const int key=synced ? date.tm_year*366+date.tm_yday : -1;
@@ -317,6 +318,9 @@ void ForestClock::Show(const tm& date, bool synced, time_t now, const DeskForeca
             air_stamp_=w.air_updated;
         }
     }
+    Visible(stamp_,reminder.empty());
+    Visible(reminder_,!reminder.empty());
+    if (!reminder.empty()) Set(reminder_,reminder.c_str());
     minute_=minute;
 }
 

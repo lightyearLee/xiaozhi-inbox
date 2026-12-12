@@ -1,7 +1,7 @@
-name: CoolKit desktop 26 OTA
+name: CoolKit desktop 29 inbox and reminders
 on:
   push:
-    branches: [firmware/ota-26]
+    branches: [firmware/desktop-29]
     paths: ['firmware/**', '.github/workflows/coolkit.yml']
 permissions:
   contents: read

@@ -38,29 +38,53 @@ using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
 Json parse(const std::string& s) { return Json(cJSON_ParseWithOpts(s.c_str(), nullptr, true), cJSON_Delete); }
 const cJSON* field(const cJSON* obj,const char* key) { return cJSON_GetObjectItemCaseSensitive(obj,key); }
 std::string stringValue(const cJSON* v) { return cJSON_IsString(v) ? v->valuestring : ""; }
-bool contains(const std::vector<DeskMessage>& v,const std::string& id) {
-    return std::any_of(v.begin(),v.end(),[&](const DeskMessage& m){return m.id==id;});
-}
 bool unpack(const cJSON* array, std::vector<DeskMessage>& out) {
     if (!cJSON_IsArray(array)) return false;
     const cJSON* item;
     cJSON_ArrayForEach(item,array) {
-        DeskMessage m{stringValue(field(item,"id")),stringValue(field(item,"title")),stringValue(field(item,"text"))};
+        const auto* id=field(item,"id");
+        const auto* title=field(item,"title");
+        const auto* text=field(item,"text");
+        if (!cJSON_IsString(id) || !cJSON_IsString(text) || (title && !cJSON_IsString(title))) return false;
+        DeskMessage m{id->valuestring,stringValue(title),text->valuestring};
         if (m.id.empty() || m.id.size()>128 || m.text.empty() || m.text.size()>640 ||
-            m.title.size()>80 || contains(out,m.id)) return false;
+            m.title.size()>80 || DeskInbox::Contains(out,m.id) ||
+            !DeskInbox::ValidUtf8(m.id) || !DeskInbox::ValidUtf8(m.title) || !DeskInbox::ValidUtf8(m.text))
+            return false;
         if (m.title.empty()) m.title="消息提醒";
         out.push_back(std::move(m));
     }
     return true;
 }
-void pack(cJSON* obj,const char* name,const std::vector<DeskMessage>& v) {
-    auto a=cJSON_AddArrayToObject(obj,name);
-    for (const auto& m:v) {
-        auto row=cJSON_CreateObject(); cJSON_AddItemToArray(a,row);
-        cJSON_AddStringToObject(row,"id",m.id.c_str()); cJSON_AddStringToObject(row,"title",m.title.c_str());
-        cJSON_AddStringToObject(row,"text",m.text.c_str());
+
+bool pack(cJSON* obj,const char* name,const std::vector<DeskMessage>& messages) {
+    auto* array=cJSON_AddArrayToObject(obj,name);
+    if (!array) return false;
+    for (const auto& m : messages) {
+        auto* row=cJSON_CreateObject();
+        if (!row) return false;
+        if (!cJSON_AddItemToArray(array,row)) {
+            cJSON_Delete(row);
+            return false;
+        }
+        if (!cJSON_AddStringToObject(row,"id",m.id.c_str()) ||
+            !cJSON_AddStringToObject(row,"title",m.title.c_str()) ||
+            !cJSON_AddStringToObject(row,"text",m.text.c_str())) return false;
     }
+    return true;
 }
+
+bool ValidFeedText(const std::string& raw) {
+    if (raw.size()>65536 || !DeskInbox::ValidUtf8(raw)) return false;
+    // cJSON represents strings as C strings. Reject encoded NUL before parsing.
+    for (size_t i=0; i+1<raw.size(); ++i) {
+        if (raw[i]!='\\') continue;
+        if (raw.compare(i,6,"\\u0000")==0) return false;
+        ++i;
+    }
+    return true;
+}
+
 bool get(const char* url, const char* service, std::string& out) {
     const DesktopOta::BackgroundNetwork use;
     if (!use) return false;
@@ -98,81 +122,128 @@ const char* sky(int c) {
     if((c>=71&&c<=77)||c==85||c==86)return "雪";
     return "雨";
 }
-std::vector<std::string> wrap(const std::string& s,size_t cols) {
-    std::vector<std::string> lines(1);
-    size_t count=0;
-    for(size_t i=0;i<s.size();) {
-        unsigned char ch=s[i];
-        size_t bytes=ch<128?1:ch<224?2:ch<240?3:4;
-        if(ch=='\n'){lines.emplace_back();count=0;++i;continue;}
-        if(count==cols){lines.emplace_back();count=0;}
-        lines.back().append(s,i,bytes);i+=bytes;++count;
+}
+
+bool Desktop::SaveInbox(const DeskInbox::State& state) {
+    if (!storage_) return false;
+    Json json(cJSON_CreateObject(),cJSON_Delete);
+    if (!json || !pack(json.get(),"current",state.current) || !pack(json.get(),"pending",state.pending)) return false;
+    auto* array=cJSON_AddArrayToObject(json.get(),"seen");
+    if (!array) return false;
+    for (const auto& id : state.seen) {
+        auto* value=cJSON_CreateString(id.c_str());
+        if (!value) return false;
+        if (!cJSON_AddItemToArray(array,value)) {
+            cJSON_Delete(value);
+            return false;
+        }
     }
-    return lines;
-}
-lv_obj_t* label(lv_obj_t* parent,int x,int y,int w,int h,int color,const lv_font_t* font) {
-    auto l=lv_label_create(parent);lv_obj_set_pos(l,x,y);lv_obj_set_size(l,w,h);
-    lv_obj_set_style_text_font(l,font,0);lv_obj_set_style_text_color(l,lv_color_hex(color),0);
-    lv_label_set_long_mode(l,LV_LABEL_LONG_CLIP);lv_label_set_text(l,"");return l;
-}
-}
-void Desktop::Save() {
-    if(!storage_)return;
-    Json j(cJSON_CreateObject(),cJSON_Delete);pack(j.get(),"current",snapshot_);pack(j.get(),"pending",pending_);
-    auto a=cJSON_AddArrayToObject(j.get(),"seen");
-    for(const auto& id:acknowledged_)cJSON_AddItemToArray(a,cJSON_CreateString(id.c_str()));
-    std::unique_ptr<char,decltype(&cJSON_free)> data(cJSON_PrintUnformatted(j.get()),cJSON_free);
-    nvs_handle_t h;
-    if(data && nvs_open_from_partition("deskstore","inbox",NVS_READWRITE,&h)==ESP_OK){
-        auto err=nvs_set_blob(h,"state",data.get(),strlen(data.get())+1);
-        if(err==ESP_OK)err=nvs_commit(h);
-        nvs_close(h);
-        if(err!=ESP_OK)ESP_LOGW("Desktop","Inbox persistence: %s",esp_err_to_name(err));
+    std::unique_ptr<char,decltype(&cJSON_free)> data(cJSON_PrintUnformatted(json.get()),cJSON_free);
+    if (!data) return false;
+    const auto size=strlen(data.get())+1;
+    // Keep room for the previous copy and NVS garbage collection in the 3 MiB partition.
+    if (size>=1024*1024) return false;
+    nvs_handle_t handle;
+    auto err=nvs_open_from_partition("deskstore","inbox",NVS_READWRITE,&handle);
+    if (err==ESP_OK) {
+        err=nvs_set_blob(handle,"state",data.get(),size);
+        if(err==ESP_OK)err=nvs_commit(handle);
+        nvs_close(handle);
     }
+    if(err!=ESP_OK) ESP_LOGW("Desktop","Inbox persistence: %s",esp_err_to_name(err));
+    return err==ESP_OK;
 }
-void Desktop::Restore(){
+
+void Desktop::Restore() {
     storage_=nvs_flash_init_partition("deskstore")==ESP_OK;
-    nvs_handle_t h;
-    if(!storage_||nvs_open_from_partition("deskstore","inbox",NVS_READONLY,&h)!=ESP_OK)return;
-    size_t size=0;std::string raw;
-    if(nvs_get_blob(h,"state",nullptr,&size)==ESP_OK && size && size<1024*1024){
+    nvs_handle_t handle;
+    if (!storage_ || nvs_open_from_partition("deskstore","inbox",NVS_READONLY,&handle)!=ESP_OK) return;
+    size_t size=0;
+    std::string raw;
+    if (nvs_get_blob(handle,"state",nullptr,&size)==ESP_OK && size && size<1024*1024) {
         raw.resize(size);
-        if(nvs_get_blob(h,"state",raw.data(),&size)!=ESP_OK)raw.clear();
+        if (nvs_get_blob(handle,"state",raw.data(),&size)!=ESP_OK) raw.clear();
     }
-    nvs_close(h);auto j=parse(raw);
-    if(!j)return;
-    std::vector<DeskMessage> current,queued;
-    if(!unpack(field(j.get(),"current"),current)||!unpack(field(j.get(),"pending"),queued))return;
-    snapshot_.swap(current);pending_.swap(queued);have_snapshot_=true;
+    nvs_close(handle);
+    auto json=parse(raw);
+    DeskInbox::State restored;
+    if (!json || !unpack(field(json.get(),"current"),restored.current) ||
+        !unpack(field(json.get(),"pending"),restored.pending)) return;
     const cJSON* id;
-    cJSON_ArrayForEach(id,field(j.get(),"seen"))if(cJSON_IsString(id))acknowledged_.emplace_back(id->valuestring);
+    cJSON_ArrayForEach(id,field(json.get(),"seen"))
+        if (cJSON_IsString(id)) restored.seen.emplace_back(id->valuestring);
+    if (restored.seen.size()>DeskInbox::MaxSeen)
+        restored.seen.erase(restored.seen.begin(),restored.seen.end()-DeskInbox::MaxSeen);
+    inbox_=std::move(restored);
+    have_snapshot_=true;
+    inbox_status_=nullptr;
 }
-bool Desktop::Merge(const std::string& raw){
-    auto j=parse(raw);if(!j)return false;
-    auto ver=field(j.get(),"version");auto arr=field(j.get(),"messages");
-    std::vector<DeskMessage> incoming;
-    if(!cJSON_IsNumber(ver)||ver->valuedouble!=1||cJSON_GetArraySize(arr)>20||!unpack(arr,incoming))return false;
+
+void Desktop::ConfirmInbox() {
+    std::lock_guard<std::mutex> serial(inbox_write_);
+    DeskInbox::State next;
+    std::string id;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (confirm_id_.empty()) return;
+        id=confirm_id_;
+        next=inbox_;
+    }
+    const bool saved=DeskInbox::Confirm(next,id) && SaveInbox(next);
     std::lock_guard<std::mutex> lock(mutex_);
-    auto equal=[](const DeskMessage& a,const DeskMessage& b){return a.id==b.id && a.text==b.text && a.title==b.title;};
-    if(have_snapshot_ && std::equal(incoming.begin(),incoming.end(),snapshot_.begin(),snapshot_.end(),equal))return true;
-    const size_t previous_pending = pending_.size();
-    for(const auto& m:incoming){
-        auto q=std::find_if(pending_.begin(),pending_.end(),[&](const DeskMessage& x){return x.id==m.id;});
-        if(q!=pending_.end())*q=m;
-        else if(!contains(snapshot_,m.id) && std::find(acknowledged_.begin(),acknowledged_.end(),m.id)==acknowledged_.end())pending_.push_back(m);
+    if (saved) {
+        inbox_=std::move(next);
+        if (inbox_.pending.empty()) inbox_chime_=false;
+        if (inbox_status_ && !strcmp(inbox_status_,"待确认已满")) retrigger_poll_=true;
     }
-    if (pending_.size() > previous_pending) {
-        inbox_chime_ = true;
-        if (page_ != Page::Update) page_ = Page::Home;
-        page_tick_ = lv_tick_get();
-        ESP_LOGI("Reminders", "inbox received %u new", unsigned(pending_.size() - previous_pending));
+    ack_failed_=!saved;
+    confirm_id_.clear();
+    last_confirm_=lv_tick_get();
+}
+
+bool Desktop::Merge(const std::string& raw) {
+    auto json=ValidFeedText(raw) ? parse(raw) : Json(nullptr,cJSON_Delete);
+    const auto* version=field(json.get(),"version");
+    const auto* messages=field(json.get(),"messages");
+    std::vector<DeskMessage> incoming;
+    if (!cJSON_IsNumber(version) || version->valuedouble!=1 || cJSON_GetArraySize(messages)>20 ||
+        !unpack(messages,incoming)) return false;
+    std::lock_guard<std::mutex> serial(inbox_write_);
+    DeskInbox::State next;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (have_snapshot_ && incoming==inbox_.current) {
+            inbox_status_=nullptr;
+            return true;
+        }
+        next=inbox_;
     }
-    snapshot_.swap(incoming);have_snapshot_=true;
-    if(!contains(snapshot_,selection_)){
-        selection_=snapshot_.empty()?"":snapshot_.front().id;
-        if(page_==Page::Detail)page_=Page::List;
+    size_t added=0;
+    if (!DeskInbox::Merge(next,std::move(incoming),added)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        inbox_status_="待确认已满";
+        return true;
     }
-    Save();return true;
+    if (!SaveInbox(next)) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        inbox_status_="保存失败";
+        return true;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    inbox_=std::move(next);
+    have_snapshot_=true;
+    inbox_status_=nullptr;
+    if (added) {
+        inbox_chime_=true;
+        if (page_!=Page::Update) page_=Page::Home;
+        page_tick_=lv_tick_get();
+        ESP_LOGI("Reminders","inbox received %u new",unsigned(added));
+    }
+    if (!DeskInbox::Contains(inbox_.current,selection_)) {
+        selection_=inbox_.current.empty() ? "" : inbox_.current.front().id;
+        if (page_==Page::Detail) page_=Page::List;
+    }
+    return true;
 }
 namespace {
 std::string windText(double speed, const cJSON* direction) {
@@ -397,10 +468,20 @@ void Desktop::Poll() {
         int64_t now = esp_timer_get_time() / 1000000;
         const bool streaming = StoryRadio::Enabled();
         const auto enough_reserve = []() { return StoryRadio::GetPlayback().reserve_ms >= 5500; };
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (retrigger_poll_) {
+                next_inbox=now;
+                retrigger_poll_=false;
+            }
+        }
         if (now >= next_inbox && (!streaming || enough_reserve() || now >= next_inbox + 30)) {
             next_inbox = now + InboxIntervalSeconds;
             std::string raw;
-            if (get(feed_url, "Inbox", raw)) Merge(raw);
+            if ((!get(feed_url,"Inbox",raw) || !Merge(raw)) && !DesktopOta::Installing()) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                inbox_status_=have_snapshot_ ? "上次结果" : "同步失败";
+            }
             continue;  // Space the next HTTPS request by at least one poll tick.
         }
         now = esp_timer_get_time() / 1000000;
@@ -437,21 +518,26 @@ void Desktop::Poll() {
     }
 }
 size_t Desktop::Selected() const{
-    for(size_t i=0;i<snapshot_.size();++i)if(snapshot_[i].id==selection_)return i;
+    for(size_t i=0;i<inbox_.current.size();++i)if(inbox_.current[i].id==selection_)return i;
     return 0;
 }
 bool Desktop::Press(DeskKey key){
     std::lock_guard<std::mutex> lock(mutex_);
     if (key == DeskKey::Boot && (ringing_[0] || ringing_[1])) {
-        try {
-            StoreDeadline(ringing_[0] ? 0 : 1, 0);
-        } catch (const std::exception& e) {
-            ESP_LOGE("Reminders", "%s", e.what());
+        if (!stop_requested_) {
+            stop_requested_=true;
+            Application::GetInstance().Schedule([this]() { StopReminder(); });
         }
         return true;
     }
-    if(Application::GetInstance().GetDeviceState()!=kDeviceStateIdle)return false;
     if (DesktopOta::Installing()) return true;
+    if (key==DeskKey::Boot && (!confirm_id_.empty() ||
+        (last_confirm_ && lv_tick_elaps(last_confirm_)<350))) return true;
+    if (Application::GetInstance().GetDeviceState()!=kDeviceStateIdle) return false;
+    if (key==DeskKey::Calendar || key==DeskKey::List || key==DeskKey::Boot) {
+        show_timer_=false;
+        timer_view_until_=0;
+    }
     if (page_ == Page::Update) {
         if (key == DeskKey::Calendar || key == DeskKey::List) {
             page_ = Page::Home;
@@ -470,17 +556,17 @@ bool Desktop::Press(DeskKey key){
     if(key==DeskKey::Calendar)page_=page_==Page::Month?Page::Home:Page::Month;
     else if(key==DeskKey::List)page_=list?Page::Home:Page::List;
     else if(key==DeskKey::Boot && list){
-        page_=page_==Page::Detail?Page::List:snapshot_.empty()?Page::Home:Page::Detail;
-    }else if(key==DeskKey::Boot && page_==Page::Home && !pending_.empty()){
-        acknowledged_.push_back(pending_.front().id);
-        if(acknowledged_.size()>100)acknowledged_.erase(acknowledged_.begin());
-        pending_.erase(pending_.begin());
-        if (pending_.empty()) inbox_chime_ = false;
-        Save();
+        page_=page_==Page::Detail?Page::List:inbox_.current.empty()?Page::Home:Page::Detail;
+    }else if(key==DeskKey::Boot && page_==Page::Home && !inbox_.pending.empty()){
+        if (inbox_task_) {
+            confirm_id_=inbox_.pending.front().id;
+            ack_failed_=false;
+            xTaskNotifyGive(inbox_task_);
+        } else ack_failed_=true;
     }else if(list && (key==DeskKey::Prev||key==DeskKey::Next)){
-        if(!snapshot_.empty()){
-            const size_t n=snapshot_.size(),offset=key==DeskKey::Next?1:n-1;
-            selection_=snapshot_[(Selected()+offset)%n].id;
+        if(!inbox_.current.empty()){
+            const size_t n=inbox_.current.size(),offset=key==DeskKey::Next?1:n-1;
+            selection_=inbox_.current[(Selected()+offset)%n].id;
         }
     }else return false;
     page_tick_=lv_tick_get();return true;
@@ -497,21 +583,22 @@ void Desktop::Start(Display* display, std::function<void()> wake_display, std::f
         lv_obj_set_size(panel_,240,240);lv_obj_set_style_bg_color(panel_,lv_color_hex(0x102825),0);
         lv_obj_set_style_bg_opa(panel_,LV_OPA_COVER,0);lv_obj_remove_flag(panel_,LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(panel_,LV_OBJ_FLAG_HIDDEN);
-        header_=label(panel_,10,6,224,26,0xa8c9b8,&font_puhui_20_4);
-        title_=label(panel_,10,39,222,28,0xe4bc78,&font_puhui_20_4);
-        body_=label(panel_,10,74,220,130,0xf7f5da,&font_puhui_20_4);
-        hint_=label(panel_,10,209,226,29,0xa8c9b8,&font_puhui_20_4);
         forest_clock_.Build(panel_);
         display_->MirrorStatusIcons(forest_clock_.WifiIcon(), nullptr);
         forest_radio_.Build(panel_, display_);
         ota_ui_.Build(panel_);
-        network_notice_ = label(panel_, 9, 190, 222, 28, 0xfff4d6, &font_puhui_20_4);
-        lv_obj_set_style_bg_color(network_notice_, lv_color_hex(0x102825), 0);
-        lv_obj_set_style_bg_opa(network_notice_, LV_OPA_COVER, 0);
-        lv_obj_set_style_text_align(network_notice_, LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_add_flag(network_notice_, LV_OBJ_FLAG_HIDDEN);
+        inbox_ui_.Build(panel_);
+        reminder_ui_.Build(panel_);
+        overlay_.Build(panel_);
         lv_timer_create([](lv_timer_t* t){static_cast<Desktop*>(lv_timer_get_user_data(t))->Tick();},200,this);
     }
+    xTaskCreate([](void* arg) {
+        auto* owner=static_cast<Desktop*>(arg);
+        for (;;) {
+            ulTaskNotifyTake(pdTRUE,portMAX_DELAY);
+            owner->ConfirmInbox();
+        }
+    },"inbox-write",6144,this,2,&inbox_task_);
     xTaskCreate([](void* arg){static_cast<Desktop*>(arg)->Poll();},"desk-net",8192,this,2,nullptr);
 }
 void Desktop::Tick(){
@@ -520,83 +607,108 @@ void Desktop::Tick(){
     CheckReminders();
     const bool ringing = ringing_[0] || ringing_[1];
     StoryRadio::SetAlarm(ringing);
-    if (!update_standby_(ringing || !pending_.empty() || page_ == Page::Update)) {
+    if (!update_standby_(ringing || !inbox_.pending.empty() || page_ == Page::Update)) {
         forest_radio_.Hide();
+        inbox_ui_.Hide();
+        reminder_ui_.Hide();
         return;
     }
-    if (!ringing && Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+    if (!ringing && !DesktopOta::Installing() &&
+        Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
         forest_radio_.Hide();
+        inbox_ui_.Hide();
+        reminder_ui_.Hide();
+        timer_view_until_=0;
         lv_obj_add_flag(panel_, LV_OBJ_FLAG_HIDDEN);
         return;
     }
     const uint32_t elapsed=lv_tick_elaps(page_tick_);
     if(page_==Page::Month && elapsed>=20000)page_=Page::Home;
-    std::string head,title,body,hint;
     time_t now=time(nullptr);tm local{};localtime_r(&now,&local);bool synced=local.tm_year>=125;
-    char buf[160],hm[8]="--:--";if(synced)strftime(hm,sizeof(hm),"%H:%M",&local);
-    bool alert=page_==Page::Home && !pending_.empty();
+    char hm[8]="--:--";if(synced)strftime(hm,sizeof(hm),"%H:%M",&local);
+    bool alert=page_==Page::Home && !inbox_.pending.empty();
     bool month=!ringing && page_==Page::Month;
     const bool home = !ringing && page_ == Page::Home && !alert && !StoryRadio::Enabled();
     lv_obj_remove_flag(panel_,LV_OBJ_FLAG_HIDDEN);
-    const auto* notice = home ? DeskNetworkNotice::Current() : nullptr;
-    if (notice) {
-        if (strcmp(lv_label_get_text(network_notice_), notice) != 0) lv_label_set_text(network_notice_, notice);
-        lv_obj_remove_flag(network_notice_, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_add_flag(network_notice_, LV_OBJ_FLAG_HIDDEN);
+    const bool connected=WifiStation::GetInstance().IsConnected();
+    if (!connected && was_connected_) wifi_changed_=lv_tick_get();
+    if (connected && !was_connected_ && seen_wifi_ && lv_tick_elaps(wifi_changed_)>1200)
+        SystemOverlay::Post(SystemOverlay::Kind::Connected);
+    if (connected) seen_wifi_=true;
+    was_connected_=connected;
+    overlay_.Show(home,DeskNetworkNotice::Current(),!connected);
+    if (ringing) {
+        ota_ui_.Hide();
+        inbox_ui_.Hide();
+        forest_clock_.Hide();
+        forest_radio_.Hide();
+        reminder_ui_.Ring(ringing_[0],hm,reminder_save_failed_);
+        return;
     }
-    if (page_ == Page::Update && !ringing) {
+    const auto remaining=TimerRemaining();
+    const auto tick=lv_tick_get();
+    if (show_timer_ && page_==Page::Home && remaining && !alert && !DesktopOta::Installing()) {
+        timer_view_until_=tick+8000;
+        show_timer_=false;
+    }
+    if (remaining && page_==Page::Home && !alert && !DesktopOta::Installing() &&
+        timer_view_until_ && static_cast<int32_t>(timer_view_until_-tick)>0) {
+        ota_ui_.Hide();
+        inbox_ui_.Hide();
+        forest_clock_.Hide();
+        forest_radio_.Hide();
+        overlay_.Show(false,nullptr,false);
+        reminder_ui_.Timer(remaining,timer_total_);
+        return;
+    }
+    reminder_ui_.Hide();
+    if (page_ == Page::Update || DesktopOta::Installing()) {
+        inbox_ui_.Hide();
         forest_clock_.Hide();
         forest_radio_.Hide();
         ota_ui_.Show(DesktopOta::GetStatus());
-        last_render_.clear();
         return;
     }
     ota_ui_.Hide();
+    if (!ringing && (alert || page_==Page::List || page_==Page::Detail)) {
+        forest_clock_.Hide();
+        forest_radio_.Hide();
+        if (alert) {
+            const auto& queue=inbox_.pending;
+            inbox_ui_.Read(queue.front(),true,0,queue.size(),queue.size()>1 ? &queue[1] : nullptr,
+                           !confirm_id_.empty(),ack_failed_ ? "保存失败，按键重试" : nullptr);
+        } else if (page_==Page::Detail && !inbox_.current.empty()) {
+            const auto selected=Selected();
+            inbox_ui_.Read(inbox_.current[selected],false,selected,inbox_.current.size(),nullptr,false,nullptr);
+        } else inbox_ui_.List(inbox_.current,Selected(),inbox_status_);
+        return;
+    }
+    inbox_ui_.Hide();
     if (month || home) {
         forest_radio_.Hide();
         int level = -1;
         bool charging = false, discharging = false;
         if (!Board::GetInstance().GetBatteryLevel(level,charging,discharging)) level = -1;
-        forest_clock_.Show(local,synced,now,forecast_,month,level,charging);
+        if (level>=0 && !charging && level<=15 && !low_battery_) {
+            low_battery_=true;
+            SystemOverlay::Post(SystemOverlay::Kind::LowBattery);
+        } else if (charging || level>=20) low_battery_=false;
+        std::string reminder;
+        if (!month && (static_cast<unsigned>(time(nullptr))/5)%2) {
+            if (remaining) reminder="> "+CountdownText(remaining,true);
+            else if (deadlines_[0]>now && synced) {
+                tm alarm{};
+                const time_t due=deadlines_[0];
+                localtime_r(&due,&alarm);
+                char value[12];
+                strftime(value,sizeof(value),"A %H:%M",&alarm);
+                reminder=value;
+            }
+        }
+        forest_clock_.Show(local,synced,now,forecast_,month,level,charging,reminder);
         return;
     }
     forest_clock_.Hide();
-    if (ringing) {
-        head = hm;
-        title = ringing_[0] ? "闹钟" : "倒计时";
-        body = "时间到了";
-        hint = "按 BOOT 停止";
-
-    }else if(page_==Page::List){
-        snprintf(buf,sizeof(buf),"消息列表   %u 条",(unsigned)snapshot_.size());head=buf;
-        if(snapshot_.empty())body=have_snapshot_?"当前没有消息":"等待同步";
-        else{
-            size_t i=Selected();title=wrap(snapshot_[i].title,10)[0];
-            size_t start=i/3*3;
-            for(size_t r=start;r<std::min(start+3,snapshot_.size());++r)
-                body+=(r==i?"> ":"  ")+wrap(snapshot_[r].text,9)[0]+"\n";
-        }
-        hint="双击音量－返回";
-    }else if(alert||page_==Page::Detail){
-        const auto& m=alert?pending_.front():snapshot_.at(Selected());
-        snprintf(buf,sizeof(buf),"%s  %s %u",hm,alert?"待确认":"消息",(unsigned)(alert?pending_.size():Selected()+1));head=buf;
-        title=wrap(m.title,10)[0];const auto lines=wrap(m.text,10);
-        const size_t rows = alert && pending_.size()>1 ? 3 : 4;
-        size_t start=(elapsed/5000%((lines.size()+rows-1)/rows))*rows;
-        for(size_t i=start;i<std::min(start+rows,lines.size());++i){if(i>start)body+='\n';body+=lines[i];}
-        if (alert && pending_.size()>1) body+="\n下一条 "+wrap(pending_[1].title,7)[0];
-        hint=alert?"BOOT 确认当前提醒":"BOOT 返回列表";
-    }else{
-        forest_radio_.Show(hm, StoryRadio::GetPlayback(),
-                           Board::GetInstance().GetAudioCodec()->output_volume());
-        last_render_.clear();
-        return;
-    }
-    forest_radio_.Hide();
-    std::string render=head+'\n'+title+'\n'+body+'\n'+hint;
-    if(render==last_render_)return;
-    last_render_=std::move(render);
-    lv_label_set_text(header_,head.c_str());lv_label_set_text(title_,title.c_str());
-    lv_label_set_text(body_,body.c_str());lv_label_set_text(hint_,hint.c_str());
+    forest_radio_.Show(hm,StoryRadio::GetPlayback(),
+                       Board::GetInstance().GetAudioCodec()->output_volume());
 }

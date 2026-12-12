@@ -5,10 +5,16 @@
 #include <esp_log.h>
 #include <esp_timer.h>
 #include <nvs.h>
+#include <algorithm>
 
 namespace {
 constexpr time_t ClockReady = 1735689600; // 2025-01-01 UTC
 constexpr const char* Keys[] = {"alarm", "timer"};
+struct TimerMeta {
+    int64_t due;
+    uint32_t version;
+    uint32_t duration;
+};
 
 time_t nextAlarm(time_t now, int hour, int minute, int days) {
     tm date{};
@@ -31,6 +37,11 @@ void Desktop::RegisterReminders() {
     if (nvs_open_from_partition("deskstore", "reminders", NVS_READONLY, &handle) == ESP_OK) {
         for (size_t i = 0; i < deadlines_.size(); ++i)
             nvs_get_i64(handle, Keys[i], &deadlines_[i]);
+        TimerMeta meta{};
+        size_t size=sizeof(meta);
+        if (nvs_get_blob(handle,"timer_meta",&meta,&size)==ESP_OK && size==sizeof(meta) &&
+            meta.version==1 && meta.due==deadlines_[1] && meta.duration>=1 && meta.duration<=604800)
+            timer_total_=meta.duration;
         nvs_close(handle);
     }
     auto& mcp = McpServer::GetInstance();
@@ -60,8 +71,8 @@ void Desktop::RegisterReminders() {
             std::lock_guard<std::mutex> lock(mutex_);
             time_t now = time(nullptr);
             if (now < ClockReady) throw std::runtime_error("设备正在校时，请稍后重试");
-            StoreDeadline(1, now + seconds);
-            timer_due_us_ = esp_timer_get_time() + int64_t(seconds) * 1000000;
+            StoreDeadline(1,now+seconds,seconds);
+            show_timer_=true;
             return std::string("已启动倒计时，秒数 ") + std::to_string(seconds);
         });
     mcp.AddTool("self.clock.cancel",
@@ -72,24 +83,58 @@ void Desktop::RegisterReminders() {
             if (kind != "alarm" && kind != "timer") throw std::runtime_error("请选择 alarm 或 timer");
             std::lock_guard<std::mutex> lock(mutex_);
             StoreDeadline(kind == "alarm" ? 0 : 1, 0);
-            if (kind == "timer") timer_due_us_ = 0;
             return true;
         });
 }
 
-// Persist before confirming a voice command. Zero cancels the entry.
-void Desktop::StoreDeadline(size_t slot, int64_t due) {
+unsigned Desktop::TimerRemaining() const {
+    if (!timer_due_us_ || !deadlines_[1]) return 0;
+    const auto left=timer_due_us_-esp_timer_get_time();
+    return left>0 ? static_cast<unsigned>((left+999999)/1000000) : 0;
+}
+
+// Existing alarm and timer keys remain the authoritative deadlines.
+void Desktop::StoreDeadline(size_t slot,int64_t due,unsigned duration) {
     nvs_handle_t handle;
-    esp_err_t err = nvs_open_from_partition("deskstore", "reminders", NVS_READWRITE, &handle);
-    if (err == ESP_OK) {
-        err = nvs_set_i64(handle, Keys[slot], due);
-        if (err == ESP_OK) err = nvs_commit(handle);
-        nvs_close(handle);
+    auto err=nvs_open_from_partition("deskstore","reminders",NVS_READWRITE,&handle);
+    if (err!=ESP_OK) throw std::runtime_error("提醒保存失败");
+    if (slot==1) {
+        err=nvs_erase_key(handle,"timer_meta");
+        if (err==ESP_ERR_NVS_NOT_FOUND) err=ESP_OK;
+        if (err==ESP_OK) err=nvs_commit(handle);
     }
-    if (err != ESP_OK) throw std::runtime_error("提醒保存失败");
-    deadlines_[slot] = due;
-    ringing_[slot] = false;
-    ESP_LOGI("Reminders", "%s %s", Keys[slot], due ? "armed" : "cleared");
+    if (err==ESP_OK) err=nvs_set_i64(handle,Keys[slot],due);
+    if (err==ESP_OK) err=nvs_commit(handle);
+    if (err==ESP_OK && slot==1) {
+        timer_total_=0;
+        if (due && duration) {
+            const TimerMeta meta{due,1,duration};
+            if (nvs_set_blob(handle,"timer_meta",&meta,sizeof(meta))==ESP_OK && nvs_commit(handle)==ESP_OK)
+                timer_total_=duration;
+        }
+        timer_due_us_=due && duration ? esp_timer_get_time()+int64_t(duration)*1000000 : 0;
+        timer_view_until_=0;
+        show_timer_=false;
+    }
+    nvs_close(handle);
+    if (err!=ESP_OK) throw std::runtime_error("提醒保存失败");
+    deadlines_[slot]=due;
+    ringing_[slot]=false;
+    reminder_save_failed_=false;
+    ESP_LOGI("Reminders","%s %s",Keys[slot],due ? "armed" : "cleared");
+}
+
+void Desktop::StopReminder() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (stop_requested_ && (ringing_[0] || ringing_[1])) {
+        try {
+            StoreDeadline(ringing_[0] ? 0 : 1,0);
+        } catch (const std::exception& e) {
+            reminder_save_failed_=true;
+            ESP_LOGE("Reminders","%s",e.what());
+        }
+    }
+    stop_requested_=false;
 }
 
 void Desktop::CheckReminders() {
@@ -97,6 +142,10 @@ void Desktop::CheckReminders() {
     const auto state = app.GetDeviceState();
     const int64_t mono = esp_timer_get_time();
     const time_t now = time(nullptr);
+    if (deadlines_[1] && !timer_due_us_ && now>=ClockReady && deadlines_[1]>now) {
+        const auto seconds=std::min<int64_t>(deadlines_[1]-now,604800);
+        timer_due_us_=mono+seconds*1000000;
+    }
     for (size_t i = 0; i < deadlines_.size(); ++i) {
         if (deadlines_[i] <= 0 || ringing_[i]) continue;
         bool due = i == 1 && timer_due_us_ ? mono >= timer_due_us_ :
@@ -108,7 +157,7 @@ void Desktop::CheckReminders() {
         }
     }
     bool ring = ringing_[0] || ringing_[1];
-    if (tone_scheduled_ || (state != kDeviceStateIdle && state != kDeviceStateListening)) return;
+    if (stop_requested_ || tone_scheduled_ || (state != kDeviceStateIdle && state != kDeviceStateListening)) return;
     if (ring ? mono < next_tone_us_ : (!inbox_chime_ || state != kDeviceStateIdle)) return;
     tone_scheduled_ = true;
     app.Schedule([this]() {
@@ -117,6 +166,7 @@ void Desktop::CheckReminders() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             tone_scheduled_ = false;
+            if (stop_requested_) return;
             alarm = ringing_[0] || ringing_[1];
             auto state = app.GetDeviceState();
             if (state != kDeviceStateIdle && !(alarm && state == kDeviceStateListening)) return;

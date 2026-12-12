@@ -1,4 +1,5 @@
 #include "muse_display.h"
+#include "forest_theme.h"
 
 #include <array>
 #include <string_view>
@@ -57,59 +58,130 @@ void ScrollSubtitle(void* object, int32_t offset) {
 }
 
 void MuseDisplay::SetEmotion(const char* emotion) {
-    const auto face = SelectFace(emotion);
+    const std::string_view word=emotion ? emotion : "";
+    const auto state=Application::GetInstance().GetDeviceState();
+    Phase phase=Phase::Hidden;
+    if (word=="boot") phase=Phase::Boot;
+    else if (state==kDeviceStateConnecting) phase=Phase::Connecting;
+    else if (state==kDeviceStateSpeaking) phase=Phase::Speaking;
+    else if (state==kDeviceStateListening) {
+        if (word=="listening") phase=Phase::Listening;
+        else if (word=="thinking" || phase_==Phase::Thinking) phase=Phase::Thinking;
+        else phase=Phase::Listening;
+    }
+    if (phase==Phase::Hidden) {
+        SpiLcdDisplay::SetEmotion(emotion);
+        DisplayLockGuard lock(this);
+        if (avatar_) {
+            Forest::Visible(avatar_,false);
+            UseSubtitleArea(false);
+        }
+        showing_avatar_=false;
+        SetPhase(phase);
+        return;
+    }
+    const auto face=phase==Phase::Boot ? Face::Happy : SelectFace(word);
     DisplayLockGuard lock(this);
     if (!avatar_) {
-        avatar_ = lv_image_create(content_);
-        lv_obj_add_flag(avatar_, LV_OBJ_FLAG_IGNORE_LAYOUT);
-        lv_obj_align(avatar_, LV_ALIGN_TOP_MID, 0, FaceTop);
+        stage_=Forest::Surface(content_,0,0,width_,FaceTop+FaceSize,Forest::Night);
+        lv_obj_add_flag(stage_,LV_OBJ_FLAG_IGNORE_LAYOUT);
+        avatar_=lv_image_create(content_);
+        lv_obj_add_flag(avatar_,LV_OBJ_FLAG_IGNORE_LAYOUT);
+        lv_obj_align(avatar_,LV_ALIGN_TOP_MID,0,FaceTop);
 
-        subtitle_area_ = lv_obj_create(content_);
+        subtitle_area_=lv_obj_create(content_);
         lv_obj_remove_style_all(subtitle_area_);
-        lv_obj_set_size(subtitle_area_, width_ * 9 / 10, SubtitleHeight);
-        lv_obj_add_flag(subtitle_area_, LV_OBJ_FLAG_IGNORE_LAYOUT);
-        lv_obj_add_flag(subtitle_area_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_align(subtitle_area_, LV_ALIGN_TOP_MID, 0, SubtitleTop);
-        lv_obj_set_scrollbar_mode(subtitle_area_, LV_SCROLLBAR_MODE_OFF);
+        lv_obj_set_size(subtitle_area_,width_*9/10,SubtitleHeight);
+        lv_obj_add_flag(subtitle_area_,LV_OBJ_FLAG_IGNORE_LAYOUT);
+        lv_obj_add_flag(subtitle_area_,LV_OBJ_FLAG_HIDDEN);
+        lv_obj_align(subtitle_area_,LV_ALIGN_TOP_MID,0,SubtitleTop);
+        lv_obj_set_scrollbar_mode(subtitle_area_,LV_SCROLLBAR_MODE_OFF);
+        for (size_t i=0;i<bars_.size();++i) {
+            const int x=(i<5 ? 13 : width_-48)+(i%5)*7;
+            bars_[i]=Forest::Surface(content_,x,92,4,7,Forest::Mint,2);
+            lv_obj_add_flag(bars_[i],LV_OBJ_FLAG_IGNORE_LAYOUT);
+        }
+        pulse_=lv_timer_create([](lv_timer_t* timer) {
+            static_cast<MuseDisplay*>(lv_timer_get_user_data(timer))->DrawPulse();
+        },240,this);
+        lv_timer_pause(pulse_);
     }
-    lv_image_set_src(avatar_, &Images[static_cast<size_t>(face)]);
-    lv_obj_add_flag(emotion_label_, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_add_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_remove_flag(avatar_, LV_OBJ_FLAG_HIDDEN);
-    showing_avatar_ = true;
-    UseSubtitleArea(true);
+    lv_image_set_src(avatar_,&Images[static_cast<size_t>(face)]);
+    showing_avatar_=true;
+    if (!previewing_) {
+        Forest::Visible(emotion_label_,false);
+        if (preview_image_) Forest::Visible(preview_image_,false);
+        Forest::Visible(avatar_,true);
+        UseSubtitleArea(true);
+    }
+    SetPhase(phase);
+}
+
+void MuseDisplay::SetPhase(Phase phase) {
+    if (!avatar_) return;
+    if (phase_!=phase) beat_=0;
+    phase_=phase;
+    Forest::Visible(stage_,showing_avatar_ && !previewing_ && phase!=Phase::Hidden);
+    if (pulse_ && showing_avatar_ && !previewing_ && phase!=Phase::Boot && phase!=Phase::Hidden)
+        lv_timer_resume(pulse_);
+    else if (pulse_) lv_timer_pause(pulse_);
+    DrawPulse();
+}
+
+void MuseDisplay::DrawPulse() {
+    if (!avatar_) return;
+    const bool visible=showing_avatar_ && !previewing_ && phase_!=Phase::Hidden;
+    const bool stars=phase_==Phase::Thinking || phase_==Phase::Connecting || phase_==Phase::Boot;
+    const auto color=phase_==Phase::Speaking ? Forest::Gold : stars ? Forest::Sky : Forest::Mint;
+    for (size_t i=0;i<bars_.size();++i) {
+        const auto part=i%5;
+        auto* bar=bars_[i];
+        Forest::Visible(bar,visible && (!stars || (part>0 && part<4)));
+        if (!visible) continue;
+        const bool active=stars ? part==1+(beat_%3) : (part+beat_)%5<3;
+        const int height=stars ? 4 : active ? 16-2*static_cast<int>(part%3) : 6;
+        lv_obj_set_height(bar,height);
+        lv_obj_set_y(bar,96-height/2);
+        lv_obj_set_style_bg_color(bar,lv_color_hex(color),0);
+        lv_obj_set_style_bg_opa(bar,active ? LV_OPA_COVER : LV_OPA_40,0);
+    }
+    if (phase_!=Phase::Boot) ++beat_;
 }
 
 void MuseDisplay::SetIcon(const char* icon) {
     SpiLcdDisplay::SetIcon(icon);
     DisplayLockGuard lock(this);
     if (avatar_) {
-        lv_obj_add_flag(avatar_, LV_OBJ_FLAG_HIDDEN);
+        Forest::Visible(avatar_,false);
         UseSubtitleArea(false);
     }
-    showing_avatar_ = false;
+    showing_avatar_=false;
+    previewing_=false;
+    SetPhase(Phase::Hidden);
 }
 
 void MuseDisplay::SetPreviewImage(const lv_img_dsc_t* image) {
     SpiLcdDisplay::SetPreviewImage(image);
     DisplayLockGuard lock(this);
-    if (!showing_avatar_) {
-        return;
+    previewing_=image!=nullptr;
+    if (showing_avatar_) {
+        if (!previewing_) Forest::Visible(emotion_label_,false);
+        Forest::Visible(avatar_,!previewing_);
+        UseSubtitleArea(!previewing_);
     }
-    if (image) {
-        lv_obj_add_flag(avatar_, LV_OBJ_FLAG_HIDDEN);
-        UseSubtitleArea(false);
-    } else {
-        lv_obj_add_flag(emotion_label_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_remove_flag(avatar_, LV_OBJ_FLAG_HIDDEN);
-        UseSubtitleArea(true);
-    }
+    SetPhase(phase_);
 }
 
 void MuseDisplay::SetChatMessage(const char* role, const char* text) {
-    SpiLcdDisplay::SetChatMessage(role, text);
+    SpiLcdDisplay::SetChatMessage(role,text);
     DisplayLockGuard lock(this);
-    UpdateSubtitleScroll();
+    const std::string_view incoming=text ? text : "";
+    const std::string_view speaker=role ? role : "";
+    const bool continuation=last_role_==speaker && !last_subtitle_.empty() &&
+        incoming.substr(0,last_subtitle_.size())==last_subtitle_;
+    if (incoming!=last_subtitle_ || speaker!=last_role_) UpdateSubtitleScroll(continuation);
+    last_role_=speaker;
+    last_subtitle_=incoming;
 }
 
 void MuseDisplay::UseSubtitleArea(bool enabled) {
@@ -129,15 +201,16 @@ void MuseDisplay::UseSubtitleArea(bool enabled) {
     }
 }
 
-void MuseDisplay::UpdateSubtitleScroll() {
+void MuseDisplay::UpdateSubtitleScroll(bool preserve) {
     if (!subtitle_area_ || lv_obj_get_parent(chat_message_label_) != subtitle_area_) {
         return;
     }
-    lv_anim_delete(subtitle_area_, ScrollSubtitle);
+    const int32_t previous=preserve ? lv_obj_get_scroll_y(subtitle_area_) : 0;
+    lv_anim_delete(subtitle_area_,ScrollSubtitle);
     lv_obj_update_layout(subtitle_area_);
-    lv_obj_scroll_to_y(subtitle_area_, 0, LV_ANIM_OFF);
+    lv_obj_scroll_to_y(subtitle_area_,previous,LV_ANIM_OFF);
     const int32_t overflow = lv_obj_get_height(chat_message_label_) - SubtitleHeight;
-    if (overflow <= 0) {
+    if (overflow <= previous) {
         return;
     }
 
@@ -145,8 +218,8 @@ void MuseDisplay::UpdateSubtitleScroll() {
     lv_anim_init(&scroll);
     lv_anim_set_var(&scroll, subtitle_area_);
     lv_anim_set_exec_cb(&scroll, ScrollSubtitle);
-    lv_anim_set_values(&scroll, 0, overflow);
+    lv_anim_set_values(&scroll, previous, overflow);
     lv_anim_set_delay(&scroll, 900);
-    lv_anim_set_duration(&scroll, 40 * overflow);
+    lv_anim_set_duration(&scroll, 40 * (overflow-previous));
     lv_anim_start(&scroll);
 }

@@ -148,13 +148,14 @@ private:
             NoteActivity();
             if (desktop_.Press(DeskKey::BootLong)) return;
             if (!StoryRadio::SetEnabled(!StoryRadio::Enabled()))
-                GetDisplay()->ShowNotification("电台启动失败");
+                SystemOverlay::Post(SystemOverlay::Kind::Failure,0,"电台启动失败");
         });
         boot_button_.OnMultipleClick([this]() {
             if (DesktopOta::Installing()) return;
             NoteActivity();
             const bool enabled = !manual_standby_.load();
             manual_standby_.store(enabled);
+            SystemOverlay::Post(SystemOverlay::Kind::Standby,enabled);
             ESP_LOGI(TAG, "Manual standby %s", enabled ? "enabled" : "disabled");
         }, 3);
         boot_button_.OnDoubleClick([this]() {
@@ -163,6 +164,7 @@ private:
                 NoteActivity();
                 ApplyRotation((rotation_ + 1) % 4);
                 Settings("desktop_screen", true).SetInt("rotation", rotation_);
+                SystemOverlay::Post(SystemOverlay::Kind::Rotation,rotation_*90);
                 ESP_LOGI(TAG, "Screen rotated clockwise to %u degrees", rotation_ * 90);
             });
         });
@@ -184,7 +186,9 @@ private:
                 volume = 100;
             }
             codec->SetOutputVolume(volume);
-            GetDisplay()->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume));
+            if (Application::GetInstance().GetDeviceState()!=kDeviceStateIdle)
+                GetDisplay()->ShowNotification(Lang::Strings::VOLUME+std::to_string(volume),1500);
+            else if (!StoryRadio::Enabled()) SystemOverlay::Post(SystemOverlay::Kind::Volume,volume);
         });
 
         volume_up_button_.OnDoubleClick([this]() {
@@ -199,7 +203,7 @@ private:
             if (DesktopOta::Installing()) return;
             NoteActivity();
             GetAudioCodec()->SetOutputVolume(100);
-            GetDisplay()->ShowNotification(Lang::Strings::MAX_VOLUME);
+            SystemOverlay::Post(SystemOverlay::Kind::Volume,100);
         });
 
         volume_down_button_.OnClick([this]() {
@@ -211,14 +215,16 @@ private:
                 volume = 0;
             }
             codec->SetOutputVolume(volume);
-            GetDisplay()->ShowNotification(Lang::Strings::VOLUME + std::to_string(volume));
+            if (Application::GetInstance().GetDeviceState()!=kDeviceStateIdle)
+                GetDisplay()->ShowNotification(Lang::Strings::VOLUME+std::to_string(volume),1500);
+            else if (!StoryRadio::Enabled()) SystemOverlay::Post(SystemOverlay::Kind::Volume,volume);
         });
 
         volume_down_button_.OnLongPress([this]() {
             if (DesktopOta::Installing()) return;
             NoteActivity();
             GetAudioCodec()->SetOutputVolume(0);
-            GetDisplay()->ShowNotification(Lang::Strings::MUTED);
+            SystemOverlay::Post(SystemOverlay::Kind::Volume,0);
         });
     }
 
@@ -272,6 +278,7 @@ public:
         power_manager_ = new PowerManager(GPIO_NUM_38);
         InitializeSpi();
         InitializeSt7789Display();
+        display_->SetEmotion("boot");
         NoteActivity();
         desktop_.Start(display_, [this]() { NoteActivity(); },
             [this](bool attention) { return UpdateStandby(attention); });

@@ -16,13 +16,13 @@ public:
     void Build(lv_obj_t* parent);
     lv_obj_t* WifiIcon() const { return wifi_; }
     void Show(const tm& date, bool synced, time_t now, const DeskForecast& weather,
-              bool calendar, int battery, bool charging);
+              bool calendar, int battery, bool charging, const std::string& reminder={});
     void Hide();
 
 private:
     lv_obj_t *root_, *scene_, *wifi_, *heading_, *moon_, *clock_, *month_, *time_;
     lv_obj_t *case_, *tip_, *fill_, *level_, *inverse_, *bolt_;
-    lv_obj_t *stamp_, *air_, *wind_, *month_hint_;
+    lv_obj_t *stamp_, *reminder_, *air_, *wind_, *month_hint_;
     std::array<lv_obj_t*,2> conditions_{}, icons_{}, ranges_{};
     std::array<lv_obj_t*,42> dates_{}, marks_{};
     lv_image_dsc_t landscape_{};

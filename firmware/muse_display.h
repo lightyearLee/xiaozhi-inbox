@@ -1,6 +1,8 @@
 #pragma once
 
 #include "display/lcd_display.h"
+#include <array>
+#include <string>
 
 class MuseDisplay : public SpiLcdDisplay {
 public:
@@ -13,7 +15,17 @@ public:
 
 private:
     void UseSubtitleArea(bool enabled);
-    void UpdateSubtitleScroll();
+    void UpdateSubtitleScroll(bool preserve=false);
+    enum class Phase { Hidden, Boot, Connecting, Listening, Thinking, Speaking };
+    void SetPhase(Phase phase);
+    void DrawPulse();
+    std::array<lv_obj_t*,10> bars_{};
+    lv_obj_t* stage_=nullptr;
+    lv_timer_t* pulse_=nullptr;
+    Phase phase_=Phase::Hidden;
+    unsigned beat_=0;
+    bool previewing_=false;
+    std::string last_role_, last_subtitle_;
     lv_obj_t* avatar_ = nullptr;
     lv_obj_t* subtitle_area_ = nullptr;
     bool showing_avatar_ = false;

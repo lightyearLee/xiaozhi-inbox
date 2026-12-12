@@ -12,7 +12,9 @@ board.mkdir(exist_ok=False)
 for name in ['config.h', 'power_manager.h']:
     shutil.copy(root / 'main/boards/xingzhi-cube-1.54tft-wifi' / name, board / name)
 generate(board / 'forest_clock.bin')
-for name in ['forest_clock.cc', 'forest_clock.h', 'network_notice.h', 'forest_ota_ui.cc', 'forest_ota_ui.h', 'ota_range.h', 'coolkit.cc', 'desktop.h', 'desktop.cc', 'reminder_tools.cc', 'clock_digits.c',
+for name in ['forest_clock.cc', 'forest_clock.h', 'forest_theme.h', 'inbox_model.h',
+             'forest_inbox_ui.cc', 'forest_inbox_ui.h', 'forest_reminder_ui.cc', 'forest_reminder_ui.h',
+             'system_overlay.cc', 'system_overlay.h', 'network_notice.h', 'forest_ota_ui.cc', 'forest_ota_ui.h', 'ota_range.h', 'coolkit.cc', 'desktop.h', 'desktop.cc', 'reminder_tools.cc', 'clock_digits.c',
              'lunar_date.h', 'calendar_events.h', 'solar_term_dates.h', 'desktop_ota.h', 'desktop_ota.cc', 'ota_public.pem', 'story_radio.h', 'story_radio.cc', 'minimp3.h', 'muse_display.h', 'muse_display.cc', 'muse_faces.bgra', 'forest_radio_ui.cc', 'forest_radio_ui.h', 'forest_story.rgb565']:
     shutil.copy(src / name, board / name)
 
@@ -64,7 +66,7 @@ with (root / 'main/CMakeLists.txt').open('a') as f:
             '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/forest_story.rgb565" BINARY)\n'
             'endif()\n')
 replace('main/idf_component.yml', '  espressif/esp_codec_dev:', '  espressif/esp_audio_codec: ==2.6.2\n  espressif/esp_codec_dev:')
-replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.26")')
+replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.29")')
 # Official activation and conversation provisioning continue; a stock OTA would replace this UI.
 app = root / 'main/application.cc'
 text = app.read_text()
@@ -181,3 +183,22 @@ replace('main/application.cc', '        Schedule([this, &wake_word]() {',
 
 prepare_components(root, src, replace)
 prepare_voice(replace)
+
+
+# Reject queued UI events left over from a completed conversation.
+replace('main/application.h', '#include <mutex>', '#include <atomic>\n#include <mutex>')
+replace('main/application.h', '    volatile DeviceState device_state_', 
+        '    std::atomic<unsigned> conversation_epoch_{0};\n    volatile DeviceState device_state_')
+replace('main/application.cc', '    device_state_ = state;',
+        '    if (state==kDeviceStateIdle || state==kDeviceStateConnecting) ++conversation_epoch_;\n    device_state_ = state;')
+for prefix,check in [
+        ('Schedule([this, display, message = std::string(text->valuestring)]() {',
+         'Schedule([this, display, epoch=conversation_epoch_.load(), message = std::string(text->valuestring)]() {'),
+        ('Schedule([this, display, emotion_str = std::string(emotion->valuestring)]() {',
+         'Schedule([this, display, epoch=conversation_epoch_.load(), emotion_str = std::string(emotion->valuestring)]() {')]:
+    target = root / 'main/application.cc'
+    data = target.read_text()
+    if data.count(prefix) != (2 if 'message =' in prefix else 1):
+        raise ValueError('Unexpected incoming dialogue callbacks')
+    data = data.replace(prefix, check+'\n                    if (epoch!=conversation_epoch_) return;')
+    target.write_text(data)
