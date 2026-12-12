@@ -151,6 +151,7 @@ private:
                 GetDisplay()->ShowNotification("电台启动失败");
         });
         boot_button_.OnMultipleClick([this]() {
+            if (DesktopOta::Installing()) return;
             NoteActivity();
             const bool enabled = !manual_standby_.load();
             manual_standby_.store(enabled);
@@ -158,6 +159,7 @@ private:
         }, 3);
         boot_button_.OnDoubleClick([this]() {
             Application::GetInstance().Schedule([this]() {
+                if (DesktopOta::Installing()) return;
                 NoteActivity();
                 ApplyRotation((rotation_ + 1) % 4);
                 Settings("desktop_screen", true).SetInt("rotation", rotation_);
@@ -194,6 +196,7 @@ private:
             desktop_.Press(DeskKey::List);
         });
         volume_up_button_.OnLongPress([this]() {
+            if (DesktopOta::Installing()) return;
             NoteActivity();
             GetAudioCodec()->SetOutputVolume(100);
             GetDisplay()->ShowNotification(Lang::Strings::MAX_VOLUME);
@@ -212,6 +215,7 @@ private:
         });
 
         volume_down_button_.OnLongPress([this]() {
+            if (DesktopOta::Installing()) return;
             NoteActivity();
             GetAudioCodec()->SetOutputVolume(0);
             GetDisplay()->ShowNotification(Lang::Strings::MUTED);

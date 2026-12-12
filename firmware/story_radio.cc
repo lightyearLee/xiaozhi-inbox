@@ -291,6 +291,8 @@ void NetworkLoop(void*) {
         auto* live = network_job.load();
         if (!live) continue;
         while (live->Continue()) {
+            const DesktopOta::BackgroundNetwork use;
+            if (!use) break;
             const size_t bytes = ReceiveLive(*live);
             if (!live->Continue() || bytes < (live->aac ? 18000u : 48000u)) break;
             ++live->attempts;

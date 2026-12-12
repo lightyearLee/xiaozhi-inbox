@@ -1,4 +1,7 @@
 #include "desktop_ota.h"
+#include "ota_range.h"
+#include <wifi_station.h>
+#include <vector>
 
 #include <cJSON.h>
 #include <esp_app_desc.h>
@@ -56,6 +59,8 @@ struct Manifest {
     std::string sha;
     size_t bytes = 0;
     std::string asset_id;
+    std::string index_sha;
+    size_t index_bytes = 0;
 };
 
 using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
@@ -63,6 +68,7 @@ std::mutex mutex;
 Manifest candidate;
 Status status;
 std::atomic<bool> installing{false};
+std::atomic<unsigned> background_sessions{0};
 esp_timer_handle_t boot_check = nullptr;
 
 int Revision(std::string_view version) {
@@ -79,8 +85,28 @@ const char* Field(const cJSON* object, const char* name) {
     return cJSON_IsString(field) ? field->valuestring : "";
 }
 
+bool UniqueObject(const cJSON* object) {
+    if (!cJSON_IsObject(object)) return false;
+    for (auto* a = object->child; a; a = a->next)
+        for (auto* b = a->next; b; b = b->next)
+            if (!strcmp(a->string, b->string)) return false;
+    return true;
+}
+
+bool IsDigest(std::string_view sha) {
+    return sha.size() == 64 && sha.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+}
+
+size_t Natural(const cJSON* object, const char* key, size_t limit) {
+    const auto* field = cJSON_GetObjectItemCaseSensitive(object, key);
+    if (!cJSON_IsNumber(field) || field->valueint <= 0 ||
+        field->valuedouble != field->valueint || static_cast<size_t>(field->valueint) > limit) return 0;
+    return field->valueint;
+}
+
 bool VerifyManifest(const std::string& envelope, Manifest& manifest) {
     Json json(cJSON_ParseWithOpts(envelope.c_str(), nullptr, true), cJSON_Delete);
+    if (!UniqueObject(json.get())) return false;
     const auto* payload = Field(json.get(), "payload");
     const auto* signature = Field(json.get(), "signature");
     std::array<unsigned char, 513> plain{};
@@ -102,18 +128,25 @@ bool VerifyManifest(const std::string& envelope, Manifest& manifest) {
     if (!verified) return false;
 
     Json body(cJSON_ParseWithOpts(reinterpret_cast<const char*>(plain.data()), nullptr, true), cJSON_Delete);
+    if (!UniqueObject(body.get())) return false;
     const auto* size = cJSON_GetObjectItemCaseSensitive(body.get(), "bytes");
     if (strcmp(Field(body.get(), "board"), "coolkit-xz-02") ||
         !cJSON_IsNumber(size) || size->valuedouble != size->valueint ||
         size->valueint < 1024 || size->valueint > SlotSize) return false;
     manifest = {Field(body.get(), "version"), Field(body.get(), "sha256"), static_cast<size_t>(size->valueint),
-                Field(body.get(), "asset_id")};
+                Field(body.get(), "asset_id"), {}, 0};
     const auto* asset_id = cJSON_GetObjectItemCaseSensitive(body.get(), "asset_id");
     if (asset_id && (!cJSON_IsString(asset_id) || manifest.asset_id.empty() ||
         manifest.asset_id.size() > 20 || manifest.asset_id.front() == '0' ||
         manifest.asset_id.find_first_not_of("0123456789") != std::string::npos)) return false;
-    return Revision(manifest.version) > 0 && manifest.sha.size() == 64 &&
-           manifest.sha.find_first_not_of("0123456789abcdef") == std::string::npos;
+    const auto* idx_sha = cJSON_GetObjectItemCaseSensitive(body.get(), "idx_sha256");
+    const auto* idx_bytes = cJSON_GetObjectItemCaseSensitive(body.get(), "idx_bytes");
+    if (idx_sha || idx_bytes) {
+        manifest.index_sha = Field(body.get(), "idx_sha256");
+        manifest.index_bytes = Natural(body.get(), "idx_bytes", 32 * 1024);
+        if (!IsDigest(manifest.index_sha) || !manifest.index_bytes) return false;
+    }
+    return Revision(manifest.version) > 0 && IsDigest(manifest.sha);
 }
 
 esp_err_t CollectManifest(esp_http_client_event_t* event) {
@@ -198,7 +231,10 @@ void CheckManifest() {
 
     std::lock_guard<std::mutex> lock(mutex);
     if (ready) candidate = std::move(manifest);
+    else candidate = {};
     status = {std::move(message), ready, false};
+    status.phase = ready ? Phase::Ready : verified ? Phase::Current : Phase::Error;
+    if (ready) status.target = candidate.version;
 }
 
 std::string Hex(const unsigned char* digest) {
@@ -239,7 +275,10 @@ esp_err_t WriteFirmware(const Manifest& manifest, const esp_partition_t* target,
         const unsigned percent = 100 * done / manifest.bytes;
         if (percent != previous_percent) {
             std::lock_guard<std::mutex> lock(mutex);
-            status.message = "更新中 " + std::to_string(percent) + "%";
+            status.phase = Phase::Write;
+            status.message = "正在写入固件";
+            status.done = done;
+            status.total = manifest.bytes;
             previous_percent = percent;
         }
     }
@@ -407,6 +446,231 @@ FileResult FetchFile(const Manifest& manifest, const std::string& file, const Fi
     return FileResult::Ok;
 }
 
+constexpr size_t IndexLimit = 32 * 1024;
+constexpr size_t PatchChunk = 64 * 1024;
+constexpr int64_t InstallWindow = 540LL * 1000000;
+
+struct PatchEntry {
+    std::string elf;
+    std::string sha;
+    size_t bytes = 0;
+    std::vector<std::string> chunks;
+};
+
+struct Index {
+    std::vector<std::string> parts;
+    std::vector<PatchEntry> patches;
+};
+
+bool HashMatches(const uint8_t* bytes, size_t size, const std::string& expected) {
+    unsigned char sha[32]{};
+    return mbedtls_sha256(bytes, size, sha, 0) == 0 && Hex(sha) == expected;
+}
+
+bool ParseHashes(const cJSON* list, size_t count, std::vector<std::string>& out) {
+    if (!cJSON_IsArray(list) || static_cast<size_t>(cJSON_GetArraySize(list)) != count) return false;
+    const cJSON* value;
+    cJSON_ArrayForEach(value, list) {
+        if (!cJSON_IsString(value) || !IsDigest(value->valuestring)) return false;
+        out.emplace_back(value->valuestring);
+    }
+    return true;
+}
+
+bool ParseIndex(const Manifest& manifest, const uint8_t* data, Index& index) {
+    if (!HashMatches(data, manifest.index_bytes, manifest.index_sha) ||
+        memchr(data, 0, manifest.index_bytes)) return false;
+    const auto* text = reinterpret_cast<const char*>(data);
+    Json root(cJSON_ParseWithLengthOpts(text, manifest.index_bytes + 1, nullptr, true), cJSON_Delete);
+    if (!UniqueObject(root.get()) || Field(root.get(), "target") != manifest.sha ||
+        Natural(root.get(), "v", 1) != 1 || Natural(root.get(), "bytes", SlotSize) != manifest.bytes ||
+        Natural(root.get(), "part_size", PartSize) != PartSize ||
+        !ParseHashes(cJSON_GetObjectItemCaseSensitive(root.get(), "parts"),
+                     (manifest.bytes + PartSize - 1) / PartSize, index.parts)) return false;
+    const auto* list = cJSON_GetObjectItemCaseSensitive(root.get(), "patches");
+    if (!cJSON_IsArray(list) || cJSON_GetArraySize(list) > 4) return false;
+    const cJSON* item;
+    cJSON_ArrayForEach(item, list) {
+        if (!UniqueObject(item)) return false;
+        PatchEntry patch;
+        patch.elf = Field(item, "base_elf");
+        patch.sha = Field(item, "sha256");
+        patch.bytes = Natural(item, "bytes", PatchLimit);
+        if (!IsDigest(patch.elf) || !IsDigest(patch.sha) || patch.bytes < 8 ||
+            Natural(item, "chunk_size", PatchChunk) != PatchChunk ||
+            !ParseHashes(cJSON_GetObjectItemCaseSensitive(item, "chunks"),
+                         (patch.bytes + PatchChunk - 1) / PatchChunk, patch.chunks) ||
+            std::any_of(index.patches.begin(), index.patches.end(),
+                        [&](const auto& other) { return patch.elf == other.elf; })) return false;
+        index.patches.push_back(std::move(patch));
+    }
+    return true;
+}
+
+struct ReplyHeaders {
+    std::string range;
+    bool duplicate_range = false;
+    bool encoded = false;
+    unsigned retry_ms = 0;
+};
+
+esp_err_t CaptureObjectHeaders(esp_http_client_event_t* event) {
+    if (event->event_id != HTTP_EVENT_ON_HEADER || !event->header_key || !event->header_value) return ESP_OK;
+    auto& head = *static_cast<ReplyHeaders*>(event->user_data);
+    const std::string_view value(event->header_value);
+    if (!strcasecmp(event->header_key, "Content-Range")) {
+        if (value.empty() || value.size() > 80 || !head.range.empty()) head.duplicate_range = true;
+        else head.range = value;
+    } else if (!strcasecmp(event->header_key, "Content-Encoding")) {
+        head.encoded |= value != "identity";
+    } else if (!strcasecmp(event->header_key, "Retry-After")) {
+        size_t seconds = 0;
+        auto remaining = value;
+        if (OtaRange::ReadNumber(remaining, seconds) && remaining.empty())
+            head.retry_ms = 1000 * std::clamp<size_t>(seconds, 1, 120);
+    }
+    return ESP_OK;
+}
+
+void TransferProgress(Phase phase, const char* text, const char* source, size_t done, size_t total,
+                      size_t rate = 0) {
+    std::lock_guard<std::mutex> lock(mutex);
+    status.phase = phase;
+    status.message = text;
+    status.source = source;
+    status.done = done;
+    status.total = total;
+    status.rate = rate;
+}
+
+enum class ObjectResult { Complete, Progress, NoProgress, Missing, BadRange, BadHash, Limited };
+
+ObjectResult ReadObject(const Manifest& manifest, const std::string& file, size_t length, size_t unit,
+                        const std::vector<std::string>& hashes, uint8_t* buffer, size_t& verified,
+                        size_t source_index, int64_t deadline, const char* label,
+                        size_t display_base, size_t display_total, unsigned& retry_ms) {
+    const auto before = verified;
+    const auto& source = FileSources[source_index];
+    const std::string tag = "coolkit-files-" + manifest.sha.substr(0, 16);
+    const std::string url = std::string(source.base) +
+        (source.use_ref_query ? file + "?ref=" + tag : tag + "/" + file);
+    ReplyHeaders headers;
+    esp_http_client_config_t config{};
+    config.url = url.c_str();
+    config.user_agent = "CoolKitDesktop-OTA/3.0";
+    config.timeout_ms = 6500;
+    config.buffer_size = 4096;
+    config.disable_auto_redirect = true;
+    config.event_handler = CaptureObjectHeaders;
+    config.user_data = &headers;
+    config.crt_bundle_attach = esp_crt_bundle_attach;
+    auto raw = esp_http_client_init(&config);
+    if (!raw) return ObjectResult::NoProgress;
+    const std::unique_ptr<std::remove_pointer_t<esp_http_client_handle_t>, decltype(&esp_http_client_cleanup)>
+        handle(raw, esp_http_client_cleanup);
+    esp_http_client_set_header(raw, "Accept", "application/vnd.github.raw+json");
+    esp_http_client_set_header(raw, "Accept-Encoding", "identity");
+    if (verified) {
+        const auto range = "bytes=" + std::to_string(verified) + "-";
+        esp_http_client_set_header(raw, "Range", range.c_str());
+    }
+    TransferProgress(Phase::Download, label, source.name, display_base + verified, display_total);
+    const auto start = esp_timer_get_time();
+    if (esp_http_client_open(raw, 0) != ESP_OK || esp_http_client_fetch_headers(raw) < 0)
+        return ObjectResult::NoProgress;
+    const auto code = esp_http_client_get_status_code(raw);
+    if (code == 404) return ObjectResult::Missing;
+    if (code == 429 || (code == 403 && headers.retry_ms)) {
+        retry_ms = headers.retry_ms ? headers.retry_ms : 15000;
+        return ObjectResult::Limited;
+    }
+    size_t end = length;
+    if (headers.encoded || headers.duplicate_range ||
+        (code == 206 && !OtaRange::Match(headers.range, verified, length, end)) ||
+        (code == 200 && (verified || !headers.range.empty())) || code == 416)
+        return ObjectResult::BadRange;
+    if (code != 200 && code != 206) return ObjectResult::NoProgress;
+    const auto length_on_wire = esp_http_client_get_content_length(raw);
+    if (length_on_wire > 0 && static_cast<size_t>(length_on_wire) != end - verified)
+        return ObjectResult::BadRange;
+
+    size_t received = verified;
+    auto last = start;
+    while (received < end && esp_timer_get_time() < deadline) {
+        const size_t chunk_end = OtaRange::EndOfChunk(verified, length, unit);
+        const int n = esp_http_client_read(raw, reinterpret_cast<char*>(buffer + received),
+                                           std::min({size_t(4096), end - received, chunk_end - received}));
+        if (n <= 0) break;
+        received += n;
+        if (received == chunk_end) {
+            if (!HashMatches(buffer + verified, chunk_end - verified, hashes[verified / unit]))
+                return ObjectResult::BadHash;
+            verified = received;
+        }
+        const auto now = esp_timer_get_time();
+        if (now - last >= 500000) {
+            TransferProgress(Phase::Download, label, source.name, display_base + verified, display_total,
+                             (received - before) * 1000000ULL / std::max<int64_t>(1, now - start));
+            last = now;
+        }
+    }
+    ESP_LOGI(Tag, "%s HTTP %d source=%s received=%u verified=%u elapsed_ms=%u",
+             label, code, source.name, unsigned(received - before), unsigned(verified), ElapsedMs(start));
+    if (verified == length) return ObjectResult::Complete;
+    return verified > before ? ObjectResult::Progress : ObjectResult::NoProgress;
+}
+
+struct Transfer {
+    int64_t deadline = esp_timer_get_time() + InstallWindow;
+    std::array<int64_t, FileSourceCount> until{};
+    size_t preferred = 0;
+
+    esp_err_t Fetch(const Manifest& manifest, const std::string& file, size_t length, size_t unit,
+                    const std::vector<std::string>& hashes, uint8_t* buffer, size_t& verified,
+                    const char* label, size_t base, size_t total) {
+        unsigned misses = 0;
+        unsigned no_progress = 0;
+        bool corrupt = false;
+        size_t source = preferred;
+        const auto source_mask = (1u << FileSourceCount) - 1;
+        while (esp_timer_get_time() < deadline && no_progress < 3 * FileSourceCount) {
+            if (!WifiStation::GetInstance().IsConnected()) {
+                TransferProgress(Phase::Waiting, "等待 Wi-Fi 恢复", "", base + verified, total);
+                const auto until_ip = std::min(deadline, esp_timer_get_time() + int64_t(90000000));
+                while (esp_timer_get_time() < until_ip && !WifiStation::GetInstance().IsConnected())
+                    WifiStation::GetInstance().WaitForConnected(500);
+                if (!WifiStation::GetInstance().IsConnected()) return ESP_ERR_HTTP_CONNECT;
+            }
+            if (esp_timer_get_time() < until[source]) {
+                source = (source + 1) % FileSourceCount;
+                ++no_progress;
+                vTaskDelay(pdMS_TO_TICKS(350));
+                continue;
+            }
+
+            const auto before = verified;
+            unsigned retry_ms = 0;
+            const auto result = ReadObject(manifest, file, length, unit, hashes, buffer, verified, source,
+                                           deadline, label, base, total, retry_ms);
+            if (result == ObjectResult::Complete) {
+                preferred = source;
+                TransferProgress(Phase::Download, label, FileSources[source].name, base + verified, total);
+                return ESP_OK;
+            }
+            if (result == ObjectResult::Missing) {
+                misses |= 1u << source;
+                if (misses == source_mask) return ESP_ERR_NOT_FOUND;
+            }
+            if (result == ObjectResult::BadHash) corrupt = true;
+            if (result == ObjectResult::Limited) until[source] = esp_timer_get_time() + retry_ms * 1000LL;
+            no_progress = verified > before ? 0 : no_progress + 1;
+            source = (source + 1) % FileSourceCount;
+            vTaskDelay(pdMS_TO_TICKS(350));
+        }
+        return corrupt ? ESP_ERR_INVALID_CRC : ESP_ERR_HTTP_CONNECT;
+    }
+};
+
 class ImageWriter {
 public:
     ImageWriter(const Manifest& manifest, const esp_partition_t* target, size_t offset = 0)
@@ -423,11 +687,7 @@ public:
         const auto err = esp_ota_write(handle_, data, size);
         if (err == ESP_OK) {
             done_ += size;
-            unsigned percent = 100 * done_ / manifest_.bytes;
-            if (percent != last_) {
-                Progress("更新中 " + std::to_string(percent) + "%");
-                last_ = percent;
-            }
+            TransferProgress(Phase::Write, "正在写入固件", "", done_, manifest_.bytes);
         }
         return err;
     }
@@ -436,6 +696,7 @@ public:
         open_ = false;
         auto err = esp_ota_end(handle_);
         if (err != ESP_OK) return err;
+        TransferProgress(Phase::Verify, "正在校验固件", "", 0, 0);
         // Hash exactly the signed application length from flash before selecting it.
         mbedtls_sha256_context sha;
         mbedtls_sha256_init(&sha);
@@ -465,7 +726,6 @@ private:
     esp_ota_handle_t handle_{};
     bool open_ = false;
     size_t done_ = 0;
-    unsigned last_ = 101;
 };
 
 uint32_t Read32(const uint8_t* data) {
@@ -630,10 +890,74 @@ esp_err_t TryPatch(const Manifest& manifest, const esp_partition_t* target) {
     return ESP_ERR_NOT_FOUND;
 }
 
+esp_err_t DownloadIndexed(const Manifest& manifest, const esp_partition_t* target) {
+    Transfer transfer;
+    Index index;
+    {
+        const auto count = manifest.index_bytes;
+        auto raw = std::make_unique<uint8_t[]>(count + 1);
+        size_t used = 0;
+        auto err = transfer.Fetch(manifest, "index-v1.json", count, count, {manifest.index_sha},
+                                  raw.get(), used, "正在读取更新索引", 0, count);
+        if (err != ESP_OK) return err;
+        raw[count] = 0;
+        if (!ParseIndex(manifest, raw.get(), index)) return ESP_ERR_INVALID_CRC;
+    }
+    auto offset = LoadPoint(manifest, target->address);
+    if (!offset) {
+        const auto elf = Hex(esp_app_get_description()->app_elf_sha256);
+        const auto patch = std::find_if(index.patches.begin(), index.patches.end(),
+                                        [&](const auto& entry) { return entry.elf == elf; });
+        if (patch != index.patches.end()) {
+            Psram delta(static_cast<uint8_t*>(heap_caps_malloc(patch->bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)), free);
+            if (delta) {
+                size_t used = 0;
+                const auto err = transfer.Fetch(manifest, "from-" + elf + ".xzp", patch->bytes, PatchChunk,
+                                                patch->chunks, delta.get(), used, "下载差分包", 0, patch->bytes);
+                if (err == ESP_OK) {
+                    if (!HashMatches(delta.get(), patch->bytes, patch->sha)) return ESP_ERR_INVALID_CRC;
+                    return ApplyPatch(delta.get(), patch->bytes, manifest, target);
+                }
+                if (err != ESP_ERR_NOT_FOUND) return err;
+            }
+        }
+    }
+
+    Psram block(static_cast<uint8_t*>(heap_caps_malloc(PartSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)), free);
+    if (!block) return ESP_ERR_NO_MEM;
+    for (size_t pos = 0; pos < offset; pos += PartSize) {
+        if (esp_partition_read(target, pos, block.get(), PartSize) != ESP_OK ||
+            !HashMatches(block.get(), PartSize, index.parts[pos / PartSize])) {
+            offset = pos;
+            SavePoint(manifest, target->address, offset);
+            break;
+        }
+    }
+    ImageWriter writer(manifest, target, offset);
+    for (size_t pos = offset; pos < manifest.bytes; pos += PartSize) {
+        size_t used = 0;
+        const auto required = std::min(PartSize, manifest.bytes - pos);
+        const auto part = pos / PartSize;
+        const auto err = transfer.Fetch(manifest, "part-" + std::to_string(part) + ".bin",
+                                        required, required, {index.parts[part]}, block.get(), used,
+                                        "下载完整固件", pos, manifest.bytes);
+        if (err != ESP_OK) return err;
+        if (const auto write = writer.Append(block.get(), required); write != ESP_OK) return write;
+        if (pos + required < manifest.bytes) SavePoint(manifest, target->address, pos + required);
+    }
+    const auto err = writer.Finish();
+    SavePoint(manifest, target->address, 0);
+    return err;
+}
+
 esp_err_t Download(const Manifest& manifest) {
     const auto* target = esp_ota_get_next_update_partition(nullptr);
-    if (!target || target->size != SlotSize || manifest.bytes > target->size)
+    const auto* running = esp_ota_get_running_partition();
+    if (!running || !target || target->address == running->address || target->size != SlotSize ||
+        (target->address != 0x100000 && target->address != 0x700000) || manifest.bytes > target->size)
         return ESP_ERR_INVALID_SIZE;
+
+    if (manifest.index_bytes) return DownloadIndexed(manifest, target);
 
     const size_t offset = LoadPoint(manifest, target->address);
     if (!offset && TryPatch(manifest, target) == ESP_OK) return ESP_OK;
@@ -661,12 +985,20 @@ void InstallFirmware() {
         manifest = candidate;
     }
     const auto started_us = esp_timer_get_time();
-    const auto err = Download(manifest);
+    const auto drain_deadline = started_us + 18000000;
+    while (background_sessions.load() && esp_timer_get_time() < drain_deadline)
+        vTaskDelay(pdMS_TO_TICKS(100));
+    const auto err = background_sessions.load() ? ESP_ERR_HTTP_CONNECT : Download(manifest);
     if (err == ESP_OK) {
         ESP_LOGI(Tag, "OTA installation completed in %u ms", ElapsedMs(started_us));
         {
             std::lock_guard<std::mutex> lock(mutex);
             status.message = "校验完成，正在重启";
+            status.phase = Phase::Restart;
+            status.done = 0;
+            status.total = 0;
+            status.rate = 0;
+            status.source.clear();
         }
         vTaskDelay(pdMS_TO_TICKS(1500));
         esp_restart();
@@ -677,13 +1009,28 @@ void InstallFirmware() {
         const char* message = "更新失败\n可重新检查";
         if (err == ESP_ERR_HTTP_CONNECT || err == ESP_ERR_HTTP_FETCH_HEADER) message = "下载连接失败\n可重新检查";
         else if (err == ESP_ERR_INVALID_CRC) message = "固件校验失败\n可重新检查";
-        status = {message, false, false};
+        const bool can_resume = err == ESP_ERR_HTTP_CONNECT || err == ESP_ERR_HTTP_FETCH_HEADER;
+        status = {message, can_resume, false};
+        status.target = manifest.version;
+        status.phase = can_resume ? Phase::Paused : Phase::Error;
+        if (can_resume) status.message = "连接中断，可重试";
         installing = false;
     }
 }
 } // namespace
 
 bool Installing() { return installing.load(); }
+
+BackgroundNetwork::BackgroundNetwork() {
+    if (installing) return;
+    ++background_sessions;
+    if (installing) --background_sessions;
+    else active_ = true;
+}
+
+BackgroundNetwork::~BackgroundNetwork() {
+    if (active_) --background_sessions;
+}
 
 Status GetStatus() {
     std::lock_guard<std::mutex> lock(mutex);
@@ -694,14 +1041,18 @@ void Check() {
     std::lock_guard<std::mutex> lock(mutex);
     if (status.busy) return;
     status = {"正在检查更新", false, true};
+    status.phase = Phase::Checking;
     if (xTaskCreate([](void*) { CheckManifest(); vTaskDelete(nullptr); }, "ota-check", 8192, nullptr, 3, nullptr) != pdPASS)
         status = {"无法启动检查", false, false};
 }
 
 void Install() {
     std::lock_guard<std::mutex> lock(mutex);
-    if (!status.ready || status.busy) return;
+    if (!status.ready || status.busy ||
+        Revision(candidate.version) <= Revision(esp_app_get_description()->version)) return;
     status = {"正在连接更新源", false, true};
+    status.phase = Phase::Download;
+    status.target = candidate.version;
     installing = true;
     if (xTaskCreate([](void*) { InstallFirmware(); vTaskDelete(nullptr); }, "ota-install", 10240, nullptr, 3, nullptr) != pdPASS) {
         status = {"无法启动更新", false, false};

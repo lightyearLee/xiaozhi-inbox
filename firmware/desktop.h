@@ -2,6 +2,7 @@
 #include "display/display.h"
 #include "forest_radio_ui.h"
 #include "forest_clock.h"
+#include "forest_ota_ui.h"
 #include <array>
 #include <functional>
 #include <ctime>
@@ -24,6 +25,7 @@ private:
     lv_obj_t* hint_ = nullptr;
     lv_obj_t* network_notice_ = nullptr;
     ForestClock forest_clock_;
+    ForestOtaUi ota_ui_;
     ForestRadioUi forest_radio_;
     DeskForecast forecast_;
     std::mutex mutex_;

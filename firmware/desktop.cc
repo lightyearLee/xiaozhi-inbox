@@ -62,10 +62,13 @@ void pack(cJSON* obj,const char* name,const std::vector<DeskMessage>& v) {
     }
 }
 bool get(const char* url, const char* service, std::string& out) {
+    const DesktopOta::BackgroundNetwork use;
+    if (!use) return false;
     esp_http_client_config_t cfg{};
     cfg.url=url; cfg.timeout_ms=15000; cfg.crt_bundle_attach=esp_crt_bundle_attach;
     cfg.user_agent="CoolKitDesktop/1.7.4 (github.com/lightyearLee/xiaozhi-inbox)"; cfg.buffer_size=2048;
     cfg.event_handler=[](esp_http_client_event_t* e) -> esp_err_t {
+        if (DesktopOta::Installing()) return ESP_FAIL;
         if (e->event_id==HTTP_EVENT_ON_DATA) {
             auto& body=*static_cast<std::string*>(e->user_data);
             if (body.size()<=65536) body.append(static_cast<const char*>(e->data),e->data_len);
@@ -453,10 +456,8 @@ bool Desktop::Press(DeskKey key){
         if (key == DeskKey::Calendar || key == DeskKey::List) {
             page_ = Page::Home;
         } else if (key == DeskKey::Boot) {
-            if (DesktopOta::GetStatus().ready) {
-                StoryRadio::SetEnabled(false);
-                DesktopOta::Install();
-            } else DesktopOta::Check();
+            if (DesktopOta::GetStatus().ready) DesktopOta::Install();
+            else DesktopOta::Check();
         }
         return true;
     }
@@ -503,6 +504,7 @@ void Desktop::Start(Display* display, std::function<void()> wake_display, std::f
         forest_clock_.Build(panel_);
         display_->MirrorStatusIcons(forest_clock_.WifiIcon(), nullptr);
         forest_radio_.Build(panel_, display_);
+        ota_ui_.Build(panel_);
         network_notice_ = label(panel_, 9, 190, 222, 28, 0xfff4d6, &font_puhui_20_4);
         lv_obj_set_style_bg_color(network_notice_, lv_color_hex(0x102825), 0);
         lv_obj_set_style_bg_opa(network_notice_, LV_OPA_COVER, 0);
@@ -543,6 +545,14 @@ void Desktop::Tick(){
     } else {
         lv_obj_add_flag(network_notice_, LV_OBJ_FLAG_HIDDEN);
     }
+    if (page_ == Page::Update && !ringing) {
+        forest_clock_.Hide();
+        forest_radio_.Hide();
+        ota_ui_.Show(DesktopOta::GetStatus());
+        last_render_.clear();
+        return;
+    }
+    ota_ui_.Hide();
     if (month || home) {
         forest_radio_.Hide();
         int level = -1;
@@ -557,13 +567,7 @@ void Desktop::Tick(){
         title = ringing_[0] ? "闹钟" : "倒计时";
         body = "时间到了";
         hint = "按 BOOT 停止";
-    } else if (page_ == Page::Update) {
-        const auto update = DesktopOta::GetStatus();
-        head = "固件更新";
-        title = update.ready ? "可以更新" : "桌面固件";
-        body = update.message;
-        hint = DesktopOta::Installing() ? "请保持供电" : update.busy ? "请稍等" :
-               update.ready ? "按 BOOT 安装" : "按 BOOT 检查";
+
     }else if(page_==Page::List){
         snprintf(buf,sizeof(buf),"消息列表   %u 条",(unsigned)snapshot_.size());head=buf;
         if(snapshot_.empty())body=have_snapshot_?"当前没有消息":"等待同步";

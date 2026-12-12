@@ -1,7 +1,7 @@
-name: CoolKit desktop 25 network candidate
+name: CoolKit desktop 26 OTA
 on:
   push:
-    branches: [firmware/network-25]
+    branches: [firmware/ota-26]
     paths: ['firmware/**', '.github/workflows/coolkit.yml']
 permissions:
   contents: read

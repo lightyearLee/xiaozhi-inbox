@@ -24,6 +24,7 @@ def main():
     parser.add_argument("--key", required=True, type=Path, help="Local EC P-256 private key")
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--asset-id", help="GitHub release asset ID for the verified xiaozhi.bin")
+    parser.add_argument("--index", type=Path, help="Verified index-v1.json for this application")
     args = parser.parse_args()
     if args.asset_id is not None and not re.fullmatch(r"[1-9][0-9]{0,19}", args.asset_id):
         parser.error("--asset-id must be a positive numeric GitHub asset ID")
@@ -57,7 +58,18 @@ def main():
     }
     if args.asset_id:
         fields["asset_id"] = args.asset_id
+    if args.index:
+        raw = args.index.read_bytes()
+        index = json.loads(raw)
+        if (not 0 < len(raw) <= 32768 or index.get("v") != 1
+                or index.get("target") != digest or index.get("bytes") != len(app)
+                or index.get("part_size") != 262144):
+            parser.error("OTA index does not match the candidate")
+        fields["idx_sha256"] = hashlib.sha256(raw).hexdigest()
+        fields["idx_bytes"] = len(raw)
     payload = json.dumps(fields, separators=(",", ":")).encode()
+    if len(payload) > 512:
+        parser.error("Payload exceeds the legacy firmware limit")
     signature = openssl("dgst", "-sha256", "-sign", str(args.key), data=payload)
     envelope = {
         "payload": base64.b64encode(payload).decode(),
