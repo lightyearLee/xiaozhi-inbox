@@ -1,7 +1,7 @@
-name: CoolKit desktop 29 inbox and reminders
+name: CoolKit desktop 29 crash diagnosis
 on:
   push:
-    branches: [firmware/desktop-29]
+    branches: [firmware/desktop-29-diagnostic]
     paths: ['firmware/**', '.github/workflows/coolkit.yml']
 permissions:
   contents: read
@@ -29,6 +29,9 @@ jobs:
           cd upstream
           idf.py -DIDF_TARGET=esp32s3 build
           mkdir ../images
+          xtensa-esp32s3-elf-addr2line -pfiaC -e build/xiaozhi.elf 0x421ba008 0x420dfd3c 0x421b9321 0x420c5005 0x420c5096 0x420c4f43 0x420c6470 0x420c64c5 0x420c64aa 0x420c6524 0x420ca6fc 0x420d8ca9 0x420d8d61 0x420c013c 0x4038579d | tee ../images/trace.txt
+          xtensa-esp32s3-elf-objdump -dC --start-address=0x421b9fc0 --stop-address=0x421ba048 build/xiaozhi.elf | tee -a ../images/trace.txt
+          cp build/xiaozhi.elf ../images/
           cp build/xiaozhi.bin build/bootloader/bootloader.bin build/partition_table/partition-table.bin sdkconfig dependencies.lock ../images/
           model=$(python -c 'import json; d=json.load(open("build/flasher_args.json")); print(next(path for addr,path in d["flash_files"].items() if int(addr,16)==0x10000))')
           cp "build/$model" ../images/srmodels.bin
@@ -41,5 +44,5 @@ jobs:
           sha256sum *.bin > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: coolkit-desktop
+          name: desktop-29-diagnostic
           path: images/
