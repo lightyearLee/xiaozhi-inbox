@@ -3,6 +3,8 @@
 #include "story_radio.h"
 #include "calendar_events.h"
 #include "application.h"
+#include "audio_codec.h"
+#include "board.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -380,10 +382,13 @@ void Desktop::Poll() {
             Application::GetInstance().GetDeviceState() != kDeviceStateIdle) continue;
 
         int64_t now = esp_timer_get_time() / 1000000;
-        if (now >= next_inbox) {
+        const bool streaming = StoryRadio::Enabled();
+        const auto enough_reserve = []() { return StoryRadio::GetPlayback().reserve_ms >= 5500; };
+        if (now >= next_inbox && (!streaming || enough_reserve() || now >= next_inbox + 30)) {
             next_inbox = now + InboxIntervalSeconds;
             std::string raw;
             if (get(feed_url, "Inbox", raw)) Merge(raw);
+            if (streaming) continue;
         }
         now = esp_timer_get_time() / 1000000;
         const time_t wall_time = time(nullptr);
@@ -394,11 +399,12 @@ void Desktop::Poll() {
             last_local_day = local_day;
             next_weather = now;
         }
-        if (now >= next_weather && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+        if (now >= next_weather && (!streaming || enough_reserve()) && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
             next_weather = now + (RefreshWeather() ? WeatherIntervalSeconds : 300);
+            if (streaming) continue;
         }
         now = esp_timer_get_time() / 1000000;
-        if (now >= next_radio && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+        if (!streaming && now >= next_radio && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
             next_radio = now + 3600;
             std::string raw;
             if (get(radio_url, "Story Quest live station", raw)) {
@@ -411,7 +417,7 @@ void Desktop::Poll() {
                 }
             }
         }
-        if (now >= next_air && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+        if (now >= next_air && (!streaming || enough_reserve()) && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
             next_air = now + (RefreshAir() ? WeatherIntervalSeconds : 300);
         }
     }
@@ -436,8 +442,10 @@ bool Desktop::Press(DeskKey key){
         if (key == DeskKey::Calendar || key == DeskKey::List) {
             page_ = Page::Home;
         } else if (key == DeskKey::Boot) {
-            if (DesktopOta::GetStatus().ready) DesktopOta::Install();
-            else DesktopOta::Check();
+            if (DesktopOta::GetStatus().ready) {
+                StoryRadio::SetEnabled(false);
+                DesktopOta::Install();
+            } else DesktopOta::Check();
         }
         return true;
     }
@@ -502,6 +510,7 @@ void Desktop::Start(Display* display, std::function<void()> wake_display, std::f
             dates_[i] = day;
         }
         BuildClock();
+        forest_radio_.Build(panel_, display_);
         lv_timer_create([](lv_timer_t* t){static_cast<Desktop*>(lv_timer_get_user_data(t))->Tick();},200,this);
     }
     xTaskCreate([](void* arg){static_cast<Desktop*>(arg)->Poll();},"desk-net",8192,this,2,nullptr);
@@ -597,8 +606,12 @@ void Desktop::Tick(){
     CheckReminders();
     const bool ringing = ringing_[0] || ringing_[1];
     StoryRadio::SetAlarm(ringing);
-    if (!update_standby_(ringing || !pending_.empty() || page_ == Page::Update)) return;
+    if (!update_standby_(ringing || !pending_.empty() || page_ == Page::Update)) {
+        forest_radio_.Hide();
+        return;
+    }
     if (!ringing && Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+        forest_radio_.Hide();
         lv_obj_add_flag(panel_, LV_OBJ_FLAG_HIDDEN);
         return;
     }
@@ -648,16 +661,18 @@ void Desktop::Tick(){
         if (alert && pending_.size()>1) body+="\n下一条 "+wrap(pending_[1].title,7)[0];
         hint=alert?"BOOT 确认当前提醒":"BOOT 返回列表";
     }else if(StoryRadio::Enabled()){
-        head = hm;
-        title = "英文故事";
-        body = std::string("Story Quest\n") + StoryRadio::Status();
-        hint = "长按 BOOT 停止";
+        lv_obj_remove_flag(panel_, LV_OBJ_FLAG_HIDDEN);
+        forest_radio_.Show(hm, StoryRadio::GetPlayback(),
+                           Board::GetInstance().GetAudioCodec()->output_volume());
+        last_render_.clear();
+        return;
     }else{
         clock=hm;
         head=std::to_string(local.tm_year)+"/"+std::to_string(local.tm_yday);
         body=weather_;
         hint=weather_range_+"\n"+weather_time_+"\n"+air_quality_+"\n"+wind_+"\n"+tomorrow_day_+"\n"+tomorrow_weather_+"\n"+tomorrow_range_;
     }
+    forest_radio_.Hide();
     std::string render=head+'\n'+title+'\n'+body+'\n'+hint+'\n'+clock;
     lv_obj_remove_flag(panel_,LV_OBJ_FLAG_HIDDEN);
     if(render==last_render_)return;

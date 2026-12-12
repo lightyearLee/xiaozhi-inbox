@@ -10,7 +10,7 @@ board.mkdir(exist_ok=False)
 for name in ['config.h', 'power_manager.h']:
     shutil.copy(root / 'main/boards/xingzhi-cube-1.54tft-wifi' / name, board / name)
 for name in ['coolkit.cc', 'desktop.h', 'desktop.cc', 'reminder_tools.cc', 'clock_digits.c',
-             'lunar_date.h', 'calendar_events.h', 'solar_term_dates.h', 'desktop_ota.h', 'desktop_ota.cc', 'ota_public.pem', 'story_radio.h', 'story_radio.cc', 'minimp3.h', 'muse_display.h', 'muse_display.cc', 'muse_faces.bgra']:
+             'lunar_date.h', 'calendar_events.h', 'solar_term_dates.h', 'desktop_ota.h', 'desktop_ota.cc', 'ota_public.pem', 'story_radio.h', 'story_radio.cc', 'minimp3.h', 'muse_display.h', 'muse_display.cc', 'muse_faces.bgra', 'forest_radio_ui.cc', 'forest_radio_ui.h', 'forest_story.rgb565']:
     shutil.copy(src / name, board / name)
 
 for asset in ['desk_alarm.p3', 'desk_message.p3']:
@@ -31,9 +31,10 @@ with (root / 'main/CMakeLists.txt').open('a') as f:
     f.write('\nif(CONFIG_BOARD_TYPE_COOLKIT_DESKTOP)\n'
             '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/muse_faces.bgra" BINARY)\n'
             '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/ota_public.pem" TEXT)\n'
+            '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/forest_story.rgb565" BINARY)\n'
             'endif()\n')
 replace('main/idf_component.yml', '  espressif/esp_codec_dev:', '  espressif/esp_audio_codec: ==2.6.2\n  espressif/esp_codec_dev:')
-replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.21")')
+replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.22")')
 # Official activation and conversation provisioning continue; a stock OTA would replace this UI.
 app = root / 'main/application.cc'
 text = app.read_text()
@@ -41,27 +42,27 @@ start = text.index('        if (ota_.HasNewVersion()) {')
 end = text.index('        ota_.MarkCurrentVersionValid();', start)
 app.write_text(text[:start] + text[end:])
 
-# Mirror the existing status bar updates into the clock without re-reading Wi-Fi or the battery.
+# Reuse the status bar's readings for both desktop screens.
 replace('main/display/display.h', '    virtual void UpdateStatusBar(bool update_all = false);', """    virtual void UpdateStatusBar(bool update_all = false);
     // Called with the display locked. The labels live for the lifetime of the screen.
-    void MirrorStatusIcons(lv_obj_t* network, lv_obj_t* battery);""")
-replace('main/display/display.h', '    bool muted_ = false;', """    lv_obj_t* clock_network_label_ = nullptr;
-    lv_obj_t* clock_battery_label_ = nullptr;
+    void MirrorStatusIcons(lv_obj_t* network, lv_obj_t* battery, bool radio = false);""")
+replace('main/display/display.h', '    bool muted_ = false;', """    lv_obj_t* network_mirrors_[2]{};
+    lv_obj_t* battery_mirrors_[2]{};
     bool muted_ = false;""")
-replace('main/display/display.cc', 'void Display::UpdateStatusBar(bool update_all) {', """void Display::MirrorStatusIcons(lv_obj_t* network, lv_obj_t* battery) {
-    clock_network_label_ = network;
-    clock_battery_label_ = battery;
-    if (network_icon_) lv_label_set_text(clock_network_label_, network_icon_);
-    if (battery_icon_) lv_label_set_text(clock_battery_label_, battery_icon_);
+replace('main/display/display.cc', 'void Display::UpdateStatusBar(bool update_all) {', """void Display::MirrorStatusIcons(lv_obj_t* network, lv_obj_t* battery, bool radio) {
+    network_mirrors_[radio] = network;
+    battery_mirrors_[radio] = battery;
+    if (network_icon_) lv_label_set_text(network, network_icon_);
+    if (battery_icon_) lv_label_set_text(battery, battery_icon_);
 }
 
 void Display::UpdateStatusBar(bool update_all) {""")
 replace('main/display/display.cc', '            lv_label_set_text(battery_label_, battery_icon_);',
         '            lv_label_set_text(battery_label_, battery_icon_);\n'
-        '            if (clock_battery_label_) lv_label_set_text(clock_battery_label_, battery_icon_);')
+        '            for (auto* icon : battery_mirrors_) if (icon) lv_label_set_text(icon, battery_icon_);')
 replace('main/display/display.cc', '                lv_label_set_text(network_label_, network_icon_);',
         '                lv_label_set_text(network_label_, network_icon_);\n'
-        '                if (clock_network_label_) lv_label_set_text(clock_network_label_, network_icon_);')
+        '                for (auto* icon : network_mirrors_) if (icon) lv_label_set_text(icon, network_icon_);')
 
 # Use local conversation events even when the server sends no emotion.
 replace('main/application.cc', '                    display->SetChatMessage("user", message.c_str());',
@@ -80,7 +81,7 @@ start = text.index('            if (cJSON_IsNumber(timezone_offset))')
 end = text.index('}',start)+1
 ota.write_text((text[:start]+text[end:]).replace('        cJSON *timezone_offset = cJSON_GetObjectItem(server_time, "timezone_offset");',''))
 with (root / 'sdkconfig.defaults.esp32s3').open('a') as f:
-    f.write('\nCONFIG_BOARD_TYPE_COOLKIT_DESKTOP=y\nCONFIG_PM_ENABLE=y\nCONFIG_LV_FONT_MONTSERRAT_48=y\nCONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y\n')
+    f.write('\nCONFIG_BOARD_TYPE_COOLKIT_DESKTOP=y\nCONFIG_PM_ENABLE=y\nCONFIG_LV_FONT_MONTSERRAT_48=y\nCONFIG_LV_FONT_MONTSERRAT_20=y\nCONFIG_LV_FONT_MONTSERRAT_28=y\nCONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y\n')
     # Permit the international stream to keep more than four TCP segments in flight.
     f.write('CONFIG_LWIP_TCP_WND_DEFAULT=28800\nCONFIG_LWIP_TCP_RECVMBOX_SIZE=24\n')
 with (root / 'partitions/v1/16m.csv').open('a') as f:

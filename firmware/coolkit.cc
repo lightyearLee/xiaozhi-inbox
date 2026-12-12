@@ -44,7 +44,7 @@ private:
     enum class Screen { On, Dim, Off };
     Screen screen_ = Screen::On;
     std::atomic<bool> manual_standby_{false};
-    std::atomic<uint32_t> last_activity_{0};
+    std::atomic<uint32_t> last_activity_{0}, last_input_{0};
     int cpu_mhz_ = 0;
     uint32_t last_pm_error_ = 0;
     bool retry_pm_ = false;
@@ -53,7 +53,9 @@ private:
     std::mutex wifi_pm_mutex_;
 
     void NoteActivity() {
-        last_activity_.store(lv_tick_get());
+        const auto now = lv_tick_get();
+        last_activity_ = now;
+        last_input_ = now;
     }
 
     void SetCpuFrequency(int mhz) {
@@ -78,11 +80,14 @@ private:
         const bool idle = Application::GetInstance().CanEnterSleepMode();
         const bool manual = manual_standby_.load();
         const bool battery = power_manager_->IsDischarging();
-        if (!idle || !battery || (manual && attention)) NoteActivity();
+        if (!idle || !battery || (manual && attention)) last_activity_ = lv_tick_get();
+        const auto sleep = StoryRadio::GetSleepDisplay();
+        const bool sleep_can_dim = idle && !attention && lv_tick_elaps(last_input_.load()) >= 10000;
         Screen next = Screen::On;
-        if (idle && manual && !attention) {
+        if ((idle && manual && !attention) || (sleep_can_dim && sleep == StoryRadio::SleepDisplay::Off)) {
             next = Screen::Off;
-        } else if (idle && !manual && battery && lv_tick_elaps(last_activity_.load()) >= 60000) {
+        } else if ((sleep_can_dim && sleep == StoryRadio::SleepDisplay::Dim) ||
+                   (idle && !manual && battery && lv_tick_elaps(last_activity_.load()) >= 60000)) {
             next = Screen::Dim;
         }
         const bool fast_network = StoryRadio::Enabled() || DesktopOta::Installing();

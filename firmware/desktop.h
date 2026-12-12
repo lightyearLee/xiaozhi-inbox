@@ -1,5 +1,6 @@
 #pragma once
 #include "display/display.h"
+#include "forest_radio_ui.h"
 #include <array>
 #include <functional>
 #include <ctime>
@@ -24,6 +25,7 @@ private:
     lv_obj_t *lunar_label_, *date_label_, *time_label_, *weather_label_, *range_label_;
     lv_obj_t *air_label_, *wind_label_, *weather_time_label_;
     lv_obj_t *tomorrow_weather_label_, *tomorrow_range_label_;
+    ForestRadioUi forest_radio_;
     void BuildClock();
     void UpdateClock(const tm& date, bool synced, const char* time);
     lv_obj_t* calendar_ = nullptr;
