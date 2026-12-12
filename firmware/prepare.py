@@ -1,6 +1,7 @@
 """Apply the desktop overlay to a fresh copy of the pinned Xiaozhi 1.7.4 source."""
 from pathlib import Path
 from forest_art import generate
+from prepare_network import prepare_components, prepare_voice
 import shutil
 import sys
 
@@ -11,7 +12,7 @@ board.mkdir(exist_ok=False)
 for name in ['config.h', 'power_manager.h']:
     shutil.copy(root / 'main/boards/xingzhi-cube-1.54tft-wifi' / name, board / name)
 generate(board / 'forest_clock.bin')
-for name in ['forest_clock.cc', 'forest_clock.h', 'coolkit.cc', 'desktop.h', 'desktop.cc', 'reminder_tools.cc', 'clock_digits.c',
+for name in ['forest_clock.cc', 'forest_clock.h', 'network_notice.h', 'coolkit.cc', 'desktop.h', 'desktop.cc', 'reminder_tools.cc', 'clock_digits.c',
              'lunar_date.h', 'calendar_events.h', 'solar_term_dates.h', 'desktop_ota.h', 'desktop_ota.cc', 'ota_public.pem', 'story_radio.h', 'story_radio.cc', 'minimp3.h', 'muse_display.h', 'muse_display.cc', 'muse_faces.bgra', 'forest_radio_ui.cc', 'forest_radio_ui.h', 'forest_story.rgb565']:
     shutil.copy(src / name, board / name)
 
@@ -63,7 +64,7 @@ with (root / 'main/CMakeLists.txt').open('a') as f:
             '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/forest_story.rgb565" BINARY)\n'
             'endif()\n')
 replace('main/idf_component.yml', '  espressif/esp_codec_dev:', '  espressif/esp_audio_codec: ==2.6.2\n  espressif/esp_codec_dev:')
-replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.24")')
+replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.25")')
 # Official activation and conversation provisioning continue; a stock OTA would replace this UI.
 app = root / 'main/application.cc'
 text = app.read_text()
@@ -177,3 +178,6 @@ replace('main/application.cc', '        Schedule([this, &wake_word]() {',
                 wake_word_->StartDetection();
                 return;
             }""")
+
+prepare_components(root, src, replace)
+prepare_voice(replace)

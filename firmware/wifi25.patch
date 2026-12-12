@@ -1,0 +1,624 @@
+--- a/include/wifi_station.h
++++ b/include/wifi_station.h
+@@ -1,6 +1,8 @@
+ #ifndef _WIFI_STATION_H_
+ #define _WIFI_STATION_H_
+ 
++#include <atomic>
++#include <mutex>
+ #include <string>
+ #include <vector>
+ #include <functional>
+@@ -23,11 +25,14 @@
+     void AddAuth(const std::string &&ssid, const std::string &&password);
+     void Start();
+     void Stop();
++    enum class Phase { Stopped, Backoff, Scanning, Associating, Address, Online, Disconnecting };
++    Phase GetPhase() const { return phase_.load(); }
++    void RequestRecovery() { expedite_.store(true); }
+     bool IsConnected();
+     bool WaitForConnected(int timeout_ms = 10000);
+     int8_t GetRssi();
+-    std::string GetSsid() const { return ssid_; }
+-    std::string GetIpAddress() const { return ip_address_; }
++    std::string GetSsid() const;
++    std::string GetIpAddress() const;
+     uint8_t GetChannel();
+     void SetPowerSaveMode(bool enabled);
+ 
+@@ -46,11 +51,23 @@
+     esp_event_handler_instance_t instance_any_id_ = nullptr;
+     esp_event_handler_instance_t instance_got_ip_ = nullptr;
+     std::string ssid_;
+-    std::string password_;
+     std::string ip_address_;
+     int8_t max_tx_power_;
+     uint8_t remember_bssid_;
+-    int reconnect_count_ = 0;
++    mutable std::mutex mutex_;
++    esp_event_handler_instance_t retry_handler_ = nullptr;
++    void* netif_ = nullptr;
++    std::atomic<uint32_t> generation_{0};
++    std::atomic<bool> expedite_{false};
++    std::atomic<Phase> phase_{Phase::Stopped};
++    int64_t deadline_us_ = 0, outage_us_ = 0;
++    unsigned episode_ = 0, failures_ = 0;
++    bool auth_failed_ = false, stable_ = false;
++    void Transition(Phase phase, int timeout_ms = 0, unsigned reason = 0);
++    void Backoff(unsigned reason = 0);
++    bool Scan();
++    void Tick();
++    static void RetryEvent(void* arg, esp_event_base_t, int32_t, void* data);
+     std::function<void(const std::string& ssid)> on_connect_;
+     std::function<void(const std::string& ssid)> on_connected_;
+     std::function<void()> on_scan_begin_;
+--- a/wifi_station.cc
++++ b/wifi_station.cc
+@@ -1,271 +1,314 @@
+ #include "wifi_station.h"
++#include "ssid_manager.h"
++
++#include <algorithm>
+ #include <cstring>
+-#include <algorithm>
+-
++
++#include <esp_log.h>
++#include <esp_netif.h>
++#include <esp_random.h>
++#include <esp_wifi_default.h>
++#include <esp_wifi.h>
+ #include <freertos/FreeRTOS.h>
+ #include <freertos/event_groups.h>
+-#include <esp_log.h>
+-#include <esp_wifi.h>
+ #include <nvs.h>
+-#include "nvs_flash.h"
+-#include <esp_netif.h>
+-#include <esp_system.h>
+-#include "ssid_manager.h"
+-
+-#define TAG "wifi"
+-#define WIFI_EVENT_CONNECTED BIT0
+-#define MAX_RECONNECT_COUNT 5
++
++namespace {
++constexpr char Tag[] = "DeskWifi";
++constexpr EventBits_t Connected = BIT0;
++constexpr unsigned MaxCandidates = 12;
++constexpr int BackoffMs[] = {300, 900, 2000, 4000, 8000};
++
++bool AuthFailure(unsigned reason) {
++    return reason == WIFI_REASON_AUTH_FAIL || reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
++           reason == WIFI_REASON_HANDSHAKE_TIMEOUT;
++}
++}
++ESP_EVENT_DEFINE_BASE(DESK_WIFI_RETRY);
+ 
+ WifiStation& WifiStation::GetInstance() {
+     static WifiStation instance;
+     return instance;
+ }
+ 
+-WifiStation::WifiStation() {
+-    // Create the event group
+-    event_group_ = xEventGroupCreate();
+-
+-    // 读取配置
++WifiStation::WifiStation() : event_group_(xEventGroupCreate()), max_tx_power_(0), remember_bssid_(0) {
+     nvs_handle_t nvs;
+-    esp_err_t err = nvs_open("wifi", NVS_READONLY, &nvs);
++    if (nvs_open("wifi", NVS_READONLY, &nvs) == ESP_OK) {
++        nvs_get_i8(nvs, "max_tx_power", &max_tx_power_);
++        nvs_get_u8(nvs, "remember_bssid", &remember_bssid_);
++        nvs_close(nvs);
++    }
++}
++
++WifiStation::~WifiStation() { vEventGroupDelete(event_group_); }
++
++void WifiStation::AddAuth(const std::string&& ssid, const std::string&& password) {
++    SsidManager::GetInstance().AddSsid(ssid, password);
++}
++
++void WifiStation::OnScanBegin(std::function<void()> callback) { on_scan_begin_ = std::move(callback); }
++void WifiStation::OnConnect(std::function<void(const std::string&)> callback) { on_connect_ = std::move(callback); }
++void WifiStation::OnConnected(std::function<void(const std::string&)> callback) { on_connected_ = std::move(callback); }
++
++void WifiStation::Start() {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (phase_ != Phase::Stopped) return;
++    ESP_ERROR_CHECK(esp_netif_init());
++    netif_ = esp_netif_create_default_wifi_sta();
++    wifi_init_config_t config = WIFI_INIT_CONFIG_DEFAULT();
++    config.nvs_enable = false;
++    ESP_ERROR_CHECK(esp_wifi_init(&config));
++    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
++    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, WifiEventHandler, this, &instance_any_id_));
++    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, ESP_EVENT_ANY_ID, IpEventHandler, this, &instance_got_ip_));
++    ESP_ERROR_CHECK(esp_event_handler_instance_register(DESK_WIFI_RETRY, 0, RetryEvent, this, &retry_handler_));
++    esp_timer_create_args_t timer{};
++    timer.callback = [](void* arg) {
++        const auto generation = static_cast<WifiStation*>(arg)->generation_.load();
++        // Driver events and timeouts run on the same event loop.
++        esp_event_post(DESK_WIFI_RETRY, 0, &generation, sizeof(generation), 0);
++    };
++    timer.arg = this;
++    timer.name = "desk-wifi";
++    timer.skip_unhandled_events = true;
++    ESP_ERROR_CHECK(esp_timer_create(&timer, &timer_handle_));
++    ++generation_;
++    failures_ = 0;
++    auth_failed_ = false;
++    outage_us_ = esp_timer_get_time();
++    Transition(Phase::Backoff);
++    ESP_ERROR_CHECK(esp_wifi_start());
++    if (max_tx_power_ != 0) ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_max_tx_power(max_tx_power_));
++    ESP_ERROR_CHECK(esp_timer_start_periodic(timer_handle_, 200000));
++}
++
++void WifiStation::Stop() {
++    {
++        std::lock_guard<std::mutex> lock(mutex_);
++        if (phase_ == Phase::Stopped) return;
++        Transition(Phase::Stopped);
++        ++generation_;
++        expedite_ = false;
++        xEventGroupClearBits(event_group_, Connected);
++        connect_queue_.clear();
++        ip_address_.clear();
++    }
++    esp_timer_stop(timer_handle_);
++    esp_timer_delete(timer_handle_);
++    timer_handle_ = nullptr;
++    esp_event_handler_instance_unregister(DESK_WIFI_RETRY, 0, retry_handler_);
++    esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, instance_any_id_);
++    esp_event_handler_instance_unregister(IP_EVENT, ESP_EVENT_ANY_ID, instance_got_ip_);
++    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_stop());
++    esp_netif_destroy_default_wifi(static_cast<esp_netif_t*>(netif_));
++    netif_ = nullptr;
++    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_deinit());
++}
++
++bool WifiStation::WaitForConnected(int timeout_ms) {
++    return xEventGroupWaitBits(event_group_, Connected, pdFALSE, pdFALSE, pdMS_TO_TICKS(timeout_ms)) & Connected;
++}
++
++bool WifiStation::IsConnected() { return xEventGroupGetBits(event_group_) & Connected; }
++
++std::string WifiStation::GetSsid() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return ssid_;
++}
++
++std::string WifiStation::GetIpAddress() const {
++    std::lock_guard<std::mutex> lock(mutex_);
++    return ip_address_;
++}
++
++int8_t WifiStation::GetRssi() {
++    wifi_ap_record_t ap{};
++    return esp_wifi_sta_get_ap_info(&ap) == ESP_OK ? ap.rssi : -127;
++}
++
++uint8_t WifiStation::GetChannel() {
++    wifi_ap_record_t ap{};
++    return esp_wifi_sta_get_ap_info(&ap) == ESP_OK ? ap.primary : 0;
++}
++
++void WifiStation::SetPowerSaveMode(bool enabled) {
++    const auto err = esp_wifi_set_ps(enabled ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
++    if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_INIT && err != ESP_ERR_WIFI_NOT_STARTED)
++        ESP_LOGW(Tag, "power policy error=%s", esp_err_to_name(err));
++}
++
++void WifiStation::Transition(Phase phase, int timeout_ms, unsigned reason) {
++    phase_ = phase;
++    const auto now = esp_timer_get_time();
++    deadline_us_ = now + static_cast<int64_t>(timeout_ms) * 1000;
++    ESP_LOGI(Tag, "attempt=%u phase=%d reason=%u timeout_ms=%d outage_ms=%lld", episode_,
++             static_cast<int>(phase), reason, timeout_ms,
++             static_cast<long long>(outage_us_ ? (now - outage_us_) / 1000 : 0));
++}
++
++void WifiStation::Backoff(unsigned reason) {
++    const auto step = std::min(failures_, 4u);
++    failures_ = std::min(failures_ + 1, 4u);
++    const int delay = auth_failed_ ? 15000 : BackoffMs[step];
++    Transition(Phase::Backoff, delay + esp_random() % 151, reason);
++}
++
++bool WifiStation::Scan() {
++    connect_queue_.clear();
++    const auto err = esp_wifi_scan_start(nullptr, false);
+     if (err != ESP_OK) {
+-        ESP_LOGE(TAG, "Failed to open NVS: %d", err);
+-    }
+-    err = nvs_get_i8(nvs, "max_tx_power", &max_tx_power_);
+-    if (err != ESP_OK) {
+-        max_tx_power_ = 0;
+-    }
+-    err = nvs_get_u8(nvs, "remember_bssid", &remember_bssid_);
+-    if (err != ESP_OK) {
+-        remember_bssid_ = 0;
+-    }
+-    nvs_close(nvs);
+-}
+-
+-WifiStation::~WifiStation() {
+-    vEventGroupDelete(event_group_);
+-}
+-
+-void WifiStation::AddAuth(const std::string &&ssid, const std::string &&password) {
+-    auto& ssid_manager = SsidManager::GetInstance();
+-    ssid_manager.AddSsid(ssid, password);
+-}
+-
+-void WifiStation::Stop() {
+-    if (timer_handle_ != nullptr) {
+-        esp_timer_stop(timer_handle_);
+-        esp_timer_delete(timer_handle_);
+-        timer_handle_ = nullptr;
+-    }
+-    
+-    // 取消注册事件处理程序
+-    if (instance_any_id_ != nullptr) {
+-        ESP_ERROR_CHECK(esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, instance_any_id_));
+-        instance_any_id_ = nullptr;
+-    }
+-    if (instance_got_ip_ != nullptr) {
+-        ESP_ERROR_CHECK(esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, instance_got_ip_));
+-        instance_got_ip_ = nullptr;
+-    }
+-
+-    // Reset the WiFi stack
+-    ESP_ERROR_CHECK(esp_wifi_stop());
+-    ESP_ERROR_CHECK(esp_wifi_deinit());
+-}
+-
+-void WifiStation::OnScanBegin(std::function<void()> on_scan_begin) {
+-    on_scan_begin_ = on_scan_begin;
+-}
+-
+-void WifiStation::OnConnect(std::function<void(const std::string& ssid)> on_connect) {
+-    on_connect_ = on_connect;
+-}
+-
+-void WifiStation::OnConnected(std::function<void(const std::string& ssid)> on_connected) {
+-    on_connected_ = on_connected;
+-}
+-
+-void WifiStation::Start() {
+-    // Initialize the TCP/IP stack
+-    ESP_ERROR_CHECK(esp_netif_init());
+-
+-    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT,
+-                                                        ESP_EVENT_ANY_ID,
+-                                                        &WifiStation::WifiEventHandler,
+-                                                        this,
+-                                                        &instance_any_id_));
+-    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT,
+-                                                        IP_EVENT_STA_GOT_IP,
+-                                                        &WifiStation::IpEventHandler,
+-                                                        this,
+-                                                        &instance_got_ip_));
+-
+-    // Create the default event loop
+-    esp_netif_create_default_wifi_sta();
+-
+-    // Initialize the WiFi stack in station mode
+-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+-    cfg.nvs_enable = false;
+-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+-    ESP_ERROR_CHECK(esp_wifi_start());
+-
+-    if (max_tx_power_ != 0) {
+-        ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(max_tx_power_));
+-    }
+-
+-    // Setup the timer to scan WiFi
+-    esp_timer_create_args_t timer_args = {
+-        .callback = [](void* arg) {
+-            esp_wifi_scan_start(nullptr, false);
+-        },
+-        .arg = this,
+-        .dispatch_method = ESP_TIMER_TASK,
+-        .name = "WiFiScanTimer",
+-        .skip_unhandled_events = true
+-    };
+-    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &timer_handle_));
+-}
+-
+-bool WifiStation::WaitForConnected(int timeout_ms) {
+-    auto bits = xEventGroupWaitBits(event_group_, WIFI_EVENT_CONNECTED, pdFALSE, pdFALSE, timeout_ms / portTICK_PERIOD_MS);
+-    return (bits & WIFI_EVENT_CONNECTED) != 0;
++        Backoff(err);
++        return false;
++    }
++    ++episode_;
++    auth_failed_ = false;
++    Transition(Phase::Scanning, 6000);
++    return true;
++}
++
++void WifiStation::Tick() {
++    const bool expedited = expedite_.exchange(false);
++    const auto now = esp_timer_get_time();
++    if (phase_ == Phase::Online) {
++        if (!stable_ && now >= deadline_us_) {
++            failures_ = 0;
++            stable_ = true;
++        }
++        return;
++    }
++    if (now < deadline_us_ && !(expedited && phase_ == Phase::Backoff && !auth_failed_)) return;
++    switch (phase_.load()) {
++    case Phase::Backoff:
++        Scan();
++        break;
++    case Phase::Scanning:
++        esp_wifi_scan_stop();
++        esp_wifi_clear_ap_list();
++        Backoff();
++        break;
++    case Phase::Associating:
++    case Phase::Address:
++        Transition(Phase::Disconnecting, 1000);
++        esp_wifi_disconnect();
++        break;
++    case Phase::Disconnecting: {
++        wifi_ap_record_t ap{};
++        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
++            deadline_us_ = now + 1000000;
++            esp_wifi_disconnect();
++        } else {
++            StartConnect();
++        }
++        break;
++    }
++    default:
++        break;
++    }
+ }
+ 
+ void WifiStation::HandleScanResult() {
+-    uint16_t ap_num = 0;
+-    esp_wifi_scan_get_ap_num(&ap_num);
+-    wifi_ap_record_t *ap_records = (wifi_ap_record_t *)malloc(ap_num * sizeof(wifi_ap_record_t));
+-    esp_wifi_scan_get_ap_records(&ap_num, ap_records);
+-    // sort by rssi descending
+-    std::sort(ap_records, ap_records + ap_num, [](const wifi_ap_record_t& a, const wifi_ap_record_t& b) {
+-        return a.rssi > b.rssi;
+-    });
+-
+-    auto& ssid_manager = SsidManager::GetInstance();
+-    auto ssid_list = ssid_manager.GetSsidList();
+-    for (int i = 0; i < ap_num; i++) {
+-        auto ap_record = ap_records[i];
+-        auto it = std::find_if(ssid_list.begin(), ssid_list.end(), [ap_record](const SsidItem& item) {
+-            return strcmp((char *)ap_record.ssid, item.ssid.c_str()) == 0;
+-        });
+-        if (it != ssid_list.end()) {
+-            ESP_LOGI(TAG, "Found AP: %s, BSSID: %02x:%02x:%02x:%02x:%02x:%02x, RSSI: %d, Channel: %d, Authmode: %d",
+-                (char *)ap_record.ssid, 
+-                ap_record.bssid[0], ap_record.bssid[1], ap_record.bssid[2],
+-                ap_record.bssid[3], ap_record.bssid[4], ap_record.bssid[5],
+-                ap_record.rssi, ap_record.primary, ap_record.authmode);
+-            WifiApRecord record = {
+-                .ssid = it->ssid,
+-                .password = it->password,
+-                .channel = ap_record.primary,
+-                .authmode = ap_record.authmode
+-            };
+-            memcpy(record.bssid, ap_record.bssid, 6);
+-            connect_queue_.push_back(record);
+-        }
+-    }
+-    free(ap_records);
+-
+-    if (connect_queue_.empty()) {
+-        ESP_LOGI(TAG, "Wait for next scan");
+-        esp_timer_start_once(timer_handle_, 10 * 1000);
++    const auto& saved = SsidManager::GetInstance().GetSsidList();
++    while (connect_queue_.size() < MaxCandidates) {
++        wifi_ap_record_t ap{};
++        if (esp_wifi_scan_get_ap_record(&ap) != ESP_OK) break;
++        const auto* name = reinterpret_cast<const char*>(ap.ssid);
++        const auto it = std::find_if(saved.begin(), saved.end(), [name](const SsidItem& item) { return item.ssid == name; });
++        if (it == saved.end() || it->ssid.empty() || it->ssid.size() > 32 || it->password.size() > 64) continue;
++        if ((ap.authmode == WIFI_AUTH_OPEN) != it->password.empty()) continue;
++        if (!remember_bssid_ && std::any_of(connect_queue_.begin(), connect_queue_.end(),
++                [&](const WifiApRecord& other) { return other.ssid == it->ssid; })) continue;
++        WifiApRecord candidate{it->ssid, it->password, ap.primary, ap.authmode, {}};
++        memcpy(candidate.bssid, ap.bssid, sizeof(candidate.bssid));
++        connect_queue_.push_back(std::move(candidate));
++    }
++    esp_wifi_clear_ap_list();
++    StartConnect();
++}
++
++void WifiStation::StartConnect() {
++    while (!connect_queue_.empty()) {
++        auto candidate = std::move(connect_queue_.front());
++        connect_queue_.erase(connect_queue_.begin());
++        wifi_config_t config{};
++        auto& sta = config.sta;
++        memcpy(sta.ssid, candidate.ssid.data(), candidate.ssid.size());
++        memcpy(sta.password, candidate.password.data(), candidate.password.size());
++        sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
++        sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
++        sta.threshold.authmode = candidate.password.empty() ? WIFI_AUTH_OPEN : WIFI_AUTH_WEP;
++        if (remember_bssid_) {
++            sta.channel = candidate.channel;
++            sta.bssid_set = true;
++            memcpy(sta.bssid, candidate.bssid, sizeof(sta.bssid));
++        }
++        auto err = esp_wifi_set_config(WIFI_IF_STA, &config);
++        if (err == ESP_OK) err = esp_wifi_connect();
++        if (err != ESP_OK) continue;
++        ssid_ = std::move(candidate.ssid);
++        Transition(Phase::Associating, 10000);
+         return;
+     }
+-
+-    StartConnect();
+-}
+-
+-void WifiStation::StartConnect() {
+-    auto ap_record = connect_queue_.front();
+-    connect_queue_.erase(connect_queue_.begin());
+-    ssid_ = ap_record.ssid;
+-    password_ = ap_record.password;
+-
+-    if (on_connect_) {
+-        on_connect_(ssid_);
+-    }
+-
+-    wifi_config_t wifi_config;
+-    bzero(&wifi_config, sizeof(wifi_config));
+-    strcpy((char *)wifi_config.sta.ssid, ap_record.ssid.c_str());
+-    strcpy((char *)wifi_config.sta.password, ap_record.password.c_str());
+-    if (remember_bssid_) {
+-        wifi_config.sta.channel = ap_record.channel;
+-        memcpy(wifi_config.sta.bssid, ap_record.bssid, 6);
+-        wifi_config.sta.bssid_set = true;
+-    }
+-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+-
+-    reconnect_count_ = 0;
+-    ESP_ERROR_CHECK(esp_wifi_connect());
+-}
+-
+-int8_t WifiStation::GetRssi() {
+-    // Get station info
+-    wifi_ap_record_t ap_info;
+-    ESP_ERROR_CHECK(esp_wifi_sta_get_ap_info(&ap_info));
+-    return ap_info.rssi;
+-}
+-
+-uint8_t WifiStation::GetChannel() {
+-    // Get station info
+-    wifi_ap_record_t ap_info;
+-    ESP_ERROR_CHECK(esp_wifi_sta_get_ap_info(&ap_info));
+-    return ap_info.primary;
+-}
+-
+-bool WifiStation::IsConnected() {
+-    return xEventGroupGetBits(event_group_) & WIFI_EVENT_CONNECTED;
+-}
+-
+-void WifiStation::SetPowerSaveMode(bool enabled) {
+-    ESP_ERROR_CHECK(esp_wifi_set_ps(enabled ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE));
+-}
+-
+-// Static event handler functions
+-void WifiStation::WifiEventHandler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data) {
+-    auto* this_ = static_cast<WifiStation*>(arg);
+-    if (event_id == WIFI_EVENT_STA_START) {
+-        esp_wifi_scan_start(nullptr, false);
+-        if (this_->on_scan_begin_) {
+-            this_->on_scan_begin_();
+-        }
+-    } else if (event_id == WIFI_EVENT_SCAN_DONE) {
+-        this_->HandleScanResult();
+-    } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
+-        xEventGroupClearBits(this_->event_group_, WIFI_EVENT_CONNECTED);
+-        if (this_->reconnect_count_ < MAX_RECONNECT_COUNT) {
+-            esp_wifi_connect();
+-            this_->reconnect_count_++;
+-            ESP_LOGI(TAG, "Reconnecting %s (attempt %d / %d)", this_->ssid_.c_str(), this_->reconnect_count_, MAX_RECONNECT_COUNT);
+-            return;
+-        }
+-
+-        if (!this_->connect_queue_.empty()) {
+-            this_->StartConnect();
+-            return;
+-        }
+-        
+-        ESP_LOGI(TAG, "No more AP to connect, wait for next scan");
+-        esp_timer_start_once(this_->timer_handle_, 10 * 1000);
+-    } else if (event_id == WIFI_EVENT_STA_CONNECTED) {
+-    }
+-}
+-
+-void WifiStation::IpEventHandler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data) {
+-    auto* this_ = static_cast<WifiStation*>(arg);
+-    auto* event = static_cast<ip_event_got_ip_t*>(event_data);
+-
+-    char ip_address[16];
+-    esp_ip4addr_ntoa(&event->ip_info.ip, ip_address, sizeof(ip_address));
+-    this_->ip_address_ = ip_address;
+-    ESP_LOGI(TAG, "Got IP: %s", this_->ip_address_.c_str());
+-    
+-    xEventGroupSetBits(this_->event_group_, WIFI_EVENT_CONNECTED);
+-    if (this_->on_connected_) {
+-        this_->on_connected_(this_->ssid_);
+-    }
+-    this_->connect_queue_.clear();
+-    this_->reconnect_count_ = 0;
+-}
++    Backoff();
++}
++
++void WifiStation::RetryEvent(void* arg, esp_event_base_t, int32_t, void* data) {
++    auto& sta = *static_cast<WifiStation*>(arg);
++    std::lock_guard<std::mutex> lock(sta.mutex_);
++    if (sta.phase_ != Phase::Stopped && *static_cast<const uint32_t*>(data) == sta.generation_) sta.Tick();
++}
++
++void WifiStation::WifiEventHandler(void* arg, esp_event_base_t, int32_t id, void* data) {
++    auto& sta = *static_cast<WifiStation*>(arg);
++    std::lock_guard<std::mutex> lock(sta.mutex_);
++    const auto phase = sta.phase_.load();
++    if (phase == Phase::Stopped) return;
++    if (id == WIFI_EVENT_SCAN_DONE) {
++        if (phase != Phase::Scanning) return;
++        if (static_cast<const wifi_event_sta_scan_done_t*>(data)->status == 0) sta.HandleScanResult();
++        else {
++            esp_wifi_clear_ap_list();
++            sta.Backoff();
++        }
++    } else if (id == WIFI_EVENT_STA_CONNECTED && phase == Phase::Associating) {
++        sta.Transition(Phase::Address, 12000);
++    } else if (id == WIFI_EVENT_STA_DISCONNECTED &&
++               (phase == Phase::Associating || phase == Phase::Address || phase == Phase::Online ||
++                phase == Phase::Disconnecting)) {
++        const auto reason = static_cast<const wifi_event_sta_disconnected_t*>(data)->reason;
++        xEventGroupClearBits(sta.event_group_, Connected);
++        sta.ip_address_.clear();
++        if (!sta.outage_us_) sta.outage_us_ = esp_timer_get_time();
++        sta.auth_failed_ |= AuthFailure(reason);
++        ESP_LOGI(Tag, "attempt=%u disconnected reason=%u", sta.episode_, static_cast<unsigned>(reason));
++        if (phase == Phase::Online) sta.Backoff(reason);
++        else sta.StartConnect();
++    }
++}
++
++void WifiStation::IpEventHandler(void* arg, esp_event_base_t, int32_t id, void* data) {
++    auto& sta = *static_cast<WifiStation*>(arg);
++    std::lock_guard<std::mutex> lock(sta.mutex_);
++    const auto phase = sta.phase_.load();
++    if (id == IP_EVENT_STA_LOST_IP && phase == Phase::Online) {
++        xEventGroupClearBits(sta.event_group_, Connected);
++        sta.ip_address_.clear();
++        sta.outage_us_ = esp_timer_get_time();
++        sta.Transition(Phase::Address, 12000);
++    } else if (id == IP_EVENT_STA_GOT_IP && (phase == Phase::Address || phase == Phase::Online)) {
++        const auto& event = *static_cast<const ip_event_got_ip_t*>(data);
++        wifi_ap_record_t ap{};
++        if (event.esp_netif != sta.netif_ || !event.ip_info.ip.addr ||
++            esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return;
++        char ip[16];
++        esp_ip4addr_ntoa(&event.ip_info.ip, ip, sizeof(ip));
++        sta.ip_address_ = ip;
++        if (phase != Phase::Online) {
++            sta.Transition(Phase::Online, 30000);
++            ESP_LOGI(Tag, "attempt=%u online rssi=%d channel=%u", sta.episode_, ap.rssi, ap.primary);
++            sta.outage_us_ = 0;
++            sta.stable_ = false;
++            sta.connect_queue_.clear();
++        }
++        xEventGroupSetBits(sta.event_group_, Connected);
++    }
++}

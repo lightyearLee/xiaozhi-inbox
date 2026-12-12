@@ -1,4 +1,6 @@
 #include "desktop.h"
+#include "network_notice.h"
+#include <wifi_station.h>
 #include "desktop_ota.h"
 #include "story_radio.h"
 #include "application.h"
@@ -380,11 +382,14 @@ bool Desktop::RefreshAir() {
 void Desktop::Poll() {
     int64_t next_inbox = 0, next_weather = 0, next_air = 0, next_radio = 0;
     int last_local_day = -1;
+    const auto can_poll = []() {
+        return WifiStation::GetInstance().IsConnected() &&
+               !DesktopOta::Installing() &&
+               Application::GetInstance().GetDeviceState() == kDeviceStateIdle;
+    };
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(2000));
-        wifi_ap_record_t ap{};
-        if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK ||
-            Application::GetInstance().GetDeviceState() != kDeviceStateIdle) continue;
+        if (!can_poll()) continue;
 
         int64_t now = esp_timer_get_time() / 1000000;
         const bool streaming = StoryRadio::Enabled();
@@ -393,7 +398,7 @@ void Desktop::Poll() {
             next_inbox = now + InboxIntervalSeconds;
             std::string raw;
             if (get(feed_url, "Inbox", raw)) Merge(raw);
-            if (streaming) continue;
+            continue;  // Space the next HTTPS request by at least one poll tick.
         }
         now = esp_timer_get_time() / 1000000;
         const time_t wall_time = time(nullptr);
@@ -404,12 +409,12 @@ void Desktop::Poll() {
             last_local_day = local_day;
             next_weather = now;
         }
-        if (now >= next_weather && (!streaming || enough_reserve()) && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+        if (now >= next_weather && (!streaming || enough_reserve()) && can_poll()) {
             next_weather = now + (RefreshWeather() ? WeatherIntervalSeconds : 300);
-            if (streaming) continue;
+            continue;  // Space the next HTTPS request by at least one poll tick.
         }
         now = esp_timer_get_time() / 1000000;
-        if (!streaming && now >= next_radio && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+        if (!streaming && now >= next_radio && can_poll()) {
             next_radio = now + 3600;
             std::string raw;
             if (get(radio_url, "Story Quest live station", raw)) {
@@ -421,8 +426,9 @@ void Desktop::Poll() {
                                                   stringValue(field(station, "url")));
                 }
             }
+            continue;
         }
-        if (now >= next_air && (!streaming || enough_reserve()) && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+        if (now >= next_air && (!streaming || enough_reserve()) && can_poll()) {
             next_air = now + (RefreshAir() ? WeatherIntervalSeconds : 300);
         }
     }
@@ -497,6 +503,11 @@ void Desktop::Start(Display* display, std::function<void()> wake_display, std::f
         forest_clock_.Build(panel_);
         display_->MirrorStatusIcons(forest_clock_.WifiIcon(), nullptr);
         forest_radio_.Build(panel_, display_);
+        network_notice_ = label(panel_, 9, 190, 222, 28, 0xfff4d6, &font_puhui_20_4);
+        lv_obj_set_style_bg_color(network_notice_, lv_color_hex(0x102825), 0);
+        lv_obj_set_style_bg_opa(network_notice_, LV_OPA_COVER, 0);
+        lv_obj_set_style_text_align(network_notice_, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_add_flag(network_notice_, LV_OBJ_FLAG_HIDDEN);
         lv_timer_create([](lv_timer_t* t){static_cast<Desktop*>(lv_timer_get_user_data(t))->Tick();},200,this);
     }
     xTaskCreate([](void* arg){static_cast<Desktop*>(arg)->Poll();},"desk-net",8192,this,2,nullptr);
@@ -525,6 +536,13 @@ void Desktop::Tick(){
     bool month=!ringing && page_==Page::Month;
     const bool home = !ringing && page_ == Page::Home && !alert && !StoryRadio::Enabled();
     lv_obj_remove_flag(panel_,LV_OBJ_FLAG_HIDDEN);
+    const auto* notice = home ? DeskNetworkNotice::Current() : nullptr;
+    if (notice) {
+        if (strcmp(lv_label_get_text(network_notice_), notice) != 0) lv_label_set_text(network_notice_, notice);
+        lv_obj_remove_flag(network_notice_, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(network_notice_, LV_OBJ_FLAG_HIDDEN);
+    }
     if (month || home) {
         forest_radio_.Hide();
         int level = -1;

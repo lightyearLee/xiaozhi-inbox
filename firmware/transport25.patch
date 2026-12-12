@@ -1,0 +1,300 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -19,6 +19,7 @@
+         "esp_driver_gpio"
+         "esp_driver_uart"
+         "esp-tls"
++        "esp_timer"
+         "esp_http_client"
+         "pthread"
+         "mqtt"
+--- a/esp_mqtt.cc
++++ b/esp_mqtt.cc
+@@ -34,12 +34,18 @@
+     mqtt_config.credentials.username = username.c_str();
+     mqtt_config.credentials.authentication.password = password.c_str();
+     mqtt_config.session.keepalive = keep_alive_seconds_;
++    mqtt_config.network.timeout_ms = MQTT_CONNECT_TIMEOUT_MS;
+ 
+     mqtt_client_handle_ = esp_mqtt_client_init(&mqtt_config);
++    if (!mqtt_client_handle_) return false;
+     esp_mqtt_client_register_event(mqtt_client_handle_, MQTT_EVENT_ANY, [](void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data) {
+         ((EspMqtt*)handler_args)->MqttEventCallback(base, event_id, event_data);
+     }, this);
+-    esp_mqtt_client_start(mqtt_client_handle_);
++    if (esp_mqtt_client_start(mqtt_client_handle_) != ESP_OK) {
++        esp_mqtt_client_destroy(mqtt_client_handle_);
++        mqtt_client_handle_ = nullptr;
++        return false;
++    }
+ 
+     auto bits = xEventGroupWaitBits(event_group_handle_, MQTT_CONNECTED_EVENT | MQTT_DISCONNECTED_EVENT | MQTT_ERROR_EVENT,
+         pdTRUE, pdFALSE, pdMS_TO_TICKS(MQTT_CONNECT_TIMEOUT_MS));
+@@ -88,6 +94,7 @@
+ }
+ 
+ void EspMqtt::Disconnect() {
++    if (!mqtt_client_handle_) return;
+     esp_mqtt_client_stop(mqtt_client_handle_);
+     esp_mqtt_client_destroy(mqtt_client_handle_);
+     mqtt_client_handle_ = nullptr;
+--- a/include/esp_mqtt.h
++++ b/include/esp_mqtt.h
+@@ -10,7 +10,7 @@
+ #include <string>
+ #include <functional>
+ 
+-#define MQTT_CONNECT_TIMEOUT_MS 10000
++#define MQTT_CONNECT_TIMEOUT_MS 4500
+ 
+ #define MQTT_INITIALIZED_EVENT BIT0
+ #define MQTT_CONNECTED_EVENT BIT1
+--- a/include/tcp_transport.h
++++ b/include/tcp_transport.h
+@@ -10,6 +10,8 @@
+ 
+     bool Connect(const char* host, int port) override;
+     void Disconnect() override;
++    void Interrupt() override;
++    bool SetHandshakeTimeout(int ms) override;
+     int Send(const char* data, size_t length) override;
+     int Receive(char* buffer, size_t bufferSize) override;
+ 
+--- a/include/tls_transport.h
++++ b/include/tls_transport.h
+@@ -11,6 +11,8 @@
+ 
+     bool Connect(const char* host, int port) override;
+     void Disconnect() override;
++    void Interrupt() override;
++    bool SetHandshakeTimeout(int ms) override;
+     int Send(const char* data, size_t length) override;
+     int Receive(char* buffer, size_t bufferSize) override;
+ 
+--- a/include/transport.h
++++ b/include/transport.h
+@@ -1,6 +1,7 @@
+ #ifndef _TRANSPORT_H_
+ #define _TRANSPORT_H_
+ 
++#include <atomic>
+ #include <cstddef>
+ 
+ class Transport {
+@@ -8,13 +9,15 @@
+     virtual ~Transport() = default;
+     virtual bool Connect(const char* host, int port) = 0;
+     virtual void Disconnect() = 0;
++    virtual void Interrupt() {}
++    virtual bool SetHandshakeTimeout(int) { return true; }
+     virtual int Send(const char* data, size_t length) = 0;
+     virtual int Receive(char* buffer, size_t bufferSize) = 0;
+ 
+     bool connected() const { return connected_; }
+ 
+ protected:
+-    bool connected_ = false;
++    std::atomic<bool> connected_{false};
+ };
+ 
+ #endif // _TRANSPORT_H_
+--- a/tcp_transport.cc
++++ b/tcp_transport.cc
+@@ -8,6 +8,7 @@
+ #include <netdb.h>
+ #include <string.h>
+ #include <errno.h>
++#include <fcntl.h>
+ 
+ #include "tcp_transport.h"
+ 
+@@ -40,7 +41,22 @@
+         return false;
+     }
+ 
+-    int ret = connect(fd_, (struct sockaddr*)&server_addr, sizeof(server_addr));
++    const int flags = fcntl(fd_, F_GETFL, 0);
++    int ret = -1;
++    if (flags >= 0 && fcntl(fd_, F_SETFL, flags | O_NONBLOCK) == 0) {
++        ret = connect(fd_, (struct sockaddr*)&server_addr, sizeof(server_addr));
++        if (ret < 0 && errno == EINPROGRESS) {
++            fd_set writable;
++            FD_ZERO(&writable);
++            FD_SET(fd_, &writable);
++            timeval timeout{4, 500000};
++            int error = 0;
++            socklen_t size = sizeof(error);
++            ret = select(fd_ + 1, nullptr, &writable, nullptr, &timeout) > 0 &&
++                  getsockopt(fd_, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == 0 ? 0 : -1;
++        }
++        if (fcntl(fd_, F_SETFL, flags) < 0) ret = -1;
++    }
+     if (ret < 0) {
+         ESP_LOGE(TAG, "Failed to connect to %s:%d", host, port);
+         close(fd_);
+@@ -50,6 +66,17 @@
+ 
+     connected_ = true;
+     return true;
++}
++
++void TcpTransport::Interrupt() {
++    connected_ = false;
++    if (fd_ >= 0) shutdown(fd_, SHUT_RDWR);
++}
++
++bool TcpTransport::SetHandshakeTimeout(int ms) {
++    const timeval timeout{ms / 1000, (ms % 1000) * 1000};
++    return setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
++           setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0;
+ }
+ 
+ void TcpTransport::Disconnect() {
+--- a/tls_transport.cc
++++ b/tls_transport.cc
+@@ -4,6 +4,7 @@
+ #include <esp_log.h>
+ #include <esp_crt_bundle.h>
+ #include <cstring>
++#include <sys/socket.h>
+ 
+ #define TAG "TlsTransport"
+ 
+@@ -20,6 +21,8 @@
+ bool TlsTransport::Connect(const char* host, int port) {
+     esp_tls_cfg_t cfg = {};
+     cfg.crt_bundle_attach = esp_crt_bundle_attach;
++    cfg.timeout_ms = 4500;
++    if (!tls_client_) return false;
+ 
+     int ret = esp_tls_conn_new_sync(host, strlen(host), port, &cfg, tls_client_);
+     if (ret != 1) {
+@@ -29,6 +32,21 @@
+ 
+     connected_ = true;
+     return true;
++}
++
++void TlsTransport::Interrupt() {
++    connected_ = false;
++    int fd = -1;
++    if (tls_client_ && esp_tls_get_conn_sockfd(tls_client_, &fd) == ESP_OK && fd >= 0)
++        shutdown(fd, SHUT_RDWR);
++}
++
++bool TlsTransport::SetHandshakeTimeout(int ms) {
++    int fd = -1;
++    if (!tls_client_ || esp_tls_get_conn_sockfd(tls_client_, &fd) != ESP_OK || fd < 0) return false;
++    const timeval timeout{ms / 1000, (ms % 1000) * 1000};
++    return setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0 &&
++           setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) == 0;
+ }
+ 
+ void TlsTransport::Disconnect() {
+@@ -56,7 +74,7 @@
+     int ret = 0;
+     do {
+         ret = esp_tls_conn_read(tls_client_, buffer, bufferSize);
+-    } while (ret == ESP_TLS_ERR_SSL_WANT_READ);
++    } while (ret == ESP_TLS_ERR_SSL_WANT_READ && connected());
+ 
+     if (ret == 0) {
+         connected_ = false;
+--- a/web_socket.cc
++++ b/web_socket.cc
+@@ -1,4 +1,5 @@
+ #include "web_socket.h"
++#include <esp_timer.h>
+ #include <esp_log.h>
+ #include <cstdlib>
+ #include <cstring>
+@@ -43,10 +44,7 @@
+ }
+ 
+ WebSocket::~WebSocket() {
+-    if (transport_->connected()) {
+-        transport_->Disconnect();
+-    }
+-
++    transport_->Interrupt();
+     if (receive_thread_.joinable()) {
+         receive_thread_.join();
+     }
+@@ -128,6 +126,10 @@
+         return false;
+     }
+ 
++    constexpr int timeout_ms = 3500;
++    const int64_t deadline = esp_timer_get_time() + timeout_ms * 1000;
++    if (!transport_->SetHandshakeTimeout(timeout_ms)) return false;
++
+     // 发送 WebSocket 握手请求
+     std::string request = "GET " + path + " HTTP/1.1\r\n";
+     if (headers_.find("Host") == headers_.end()) {
+@@ -144,18 +146,18 @@
+     }
+ 
+     std::string buffer;
+-    // Read byte by byte until \r\n\r\n
+-    while (transport_->connected()) {
++    // Bound the upgrade response by time and size, including a trickling peer.
++    while (buffer.size() < 4096 && transport_->connected()) {
++        const auto remaining = (deadline - esp_timer_get_time()) / 1000;
++        if (remaining <= 0 || !transport_->SetHandshakeTimeout(remaining)) return false;
+         char c = 0;
+-        if (transport_->Receive(&c, 1) == 1) {
+-            buffer.push_back(c);
+-            if (buffer.size() >= 4 && buffer.substr(buffer.size() - 4) == "\r\n\r\n") {
+-                break;
+-            }
+-        }
+-    }
+-
+-    if (buffer.find("HTTP/1.1 101") == std::string::npos) {
++        if (transport_->Receive(&c, 1) != 1) return false;
++        buffer.push_back(c);
++        if (buffer.size() >= 4 && buffer.compare(buffer.size() - 4, 4, "\r\n\r\n") == 0) break;
++    }
++
++    if (buffer.size() < 4 || buffer.compare(buffer.size() - 4, 4, "\r\n\r\n") != 0 ||
++        buffer.find("HTTP/1.1 101 ") != 0 || !transport_->SetHandshakeTimeout(0)) {
+         ESP_LOGE(TAG, "WebSocket handshake failed");
+         return false;
+     }
+@@ -337,7 +339,7 @@
+                         }
+                         break;
+                     case 0x8: // 关闭帧
+-                        transport_->Disconnect();
++                        transport_->Interrupt();
+                         break;
+                     case 0x9: // Ping
+                         // 发送 Pong
+@@ -362,7 +364,7 @@
+ 
+             if (buffer_offset >= receive_buffer_size_) {
+                 ESP_LOGE(TAG, "Receive buffer overflow");
+-                transport_->Disconnect();
++                transport_->Interrupt();
+             }
+         }
+     }
+@@ -375,7 +377,8 @@
+ 
+ bool WebSocket::SendAllRaw(const void* data, size_t len) {
+     auto ptr = (char*)data;
+-    while (transport_->connected() && len > 0) {
++    const auto deadline = esp_timer_get_time() + 3500000;
++    while (transport_->connected() && len > 0 && esp_timer_get_time() < deadline) {
+         int sent = transport_->Send(ptr, len);
+         if (sent < 0) {
+             return false;
+@@ -383,7 +386,7 @@
+         ptr += sent;
+         len -= sent;
+     }
+-    return true;
++    return len == 0;
+ }
+ 
+ bool WebSocket::SendControlFrame(uint8_t opcode, const void* data, size_t len) {

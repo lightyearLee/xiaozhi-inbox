@@ -22,6 +22,7 @@ private:
     lv_obj_t* title_ = nullptr;
     lv_obj_t* body_ = nullptr;
     lv_obj_t* hint_ = nullptr;
+    lv_obj_t* network_notice_ = nullptr;
     ForestClock forest_clock_;
     ForestRadioUi forest_radio_;
     DeskForecast forecast_;

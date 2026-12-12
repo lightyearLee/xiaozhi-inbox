@@ -1,7 +1,7 @@
-name: CoolKit forest clock and calendar
+name: CoolKit desktop 25 network candidate
 on:
   push:
-    branches: [firmware/forest-clock]
+    branches: [firmware/network-25]
     paths: ['firmware/**', '.github/workflows/coolkit.yml']
 permissions:
   contents: read
