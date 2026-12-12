@@ -1,0 +1,47 @@
+name: Stage verified CoolKit desktop.24
+on:
+  push:
+    branches: [firmware/forest-clock]
+    paths: ['.github/workflows/stage-desktop-24.yml']
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish-candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7dadd622bb471cc864f749ad3044cd6cf1f1d03b
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 48988121577
+          name: coolkit-desktop
+          path: images
+      - name: Verify the exact app, stage patches and check all published bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd images
+          sha256sum -c SHA256SUMS
+          expected=0ca8ad5ced89821ebe0be476b490bd4d058fc488cf18802913568e423f7062c2
+          echo "$expected  xiaozhi.bin" | sha256sum -c
+          gh auth setup-git
+          python ../firmware/stage_ota.py xiaozhi.bin "$GITHUB_REPOSITORY"
+          git clone -q --depth=1 --branch coolkit-files-0ca8ad5ced89821e "https://github.com/$GITHUB_REPOSITORY.git" parts
+          for i in {0..18}; do cat "parts/part-$i.bin"; done > assembled.bin
+          cmp xiaozhi.bin assembled.bin
+          gh release download coolkit-ota-1.7.4-desktop.23-6a198e92ee5c5cec -p xiaozhi.bin -O old.bin --repo "$GITHUB_REPOSITORY"
+          echo "6a198e92ee5c5cec4e5574284b6d507d9c8641d7a106693ce2bd44dca3e83b5c  old.bin" | sha256sum -c
+          python ../firmware/make_ota_patch.py old.bin xiaozhi.bin reference.xzp
+          cmp reference.xzp parts/from-160296616f6e1ee49cb1d783e0912b1a2438184023bec451383cb7544d88d923.xzp
+          tag=coolkit-ota-1.7.4-desktop.24-0ca8ad5ced89821e
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" xiaozhi.bin --repo "$GITHUB_REPOSITORY" --target 7dadd622bb471cc864f749ad3044cd6cf1f1d03b --title "CoolKit OTA 1.7.4-desktop.24" --notes "Forest clock, four time-of-day scenes, weather, lunar calendar and inverted battery percentage for AIXZ-01. Install via signed desktop OTA." --prerelease --latest=false
+          fi
+          gh release download "$tag" -p xiaozhi.bin -O uploaded.bin --repo "$GITHUB_REPOSITORY"
+          cmp xiaozhi.bin uploaded.bin
