@@ -23,10 +23,16 @@ private:
     lv_obj_t* hint_ = nullptr;
     lv_obj_t* face_ = nullptr;
     lv_obj_t *lunar_label_, *date_label_, *time_label_, *weather_label_, *range_label_;
+    lv_obj_t* battery_percent_ = nullptr;
+    int32_t date_width_with_percent_ = 0;
+    int clock_date_key_ = -2;
+    int clock_battery_level_ = -2;
+    bool clock_battery_fits_ = false;
     lv_obj_t *air_label_, *wind_label_, *weather_time_label_;
     lv_obj_t *tomorrow_weather_label_, *tomorrow_range_label_;
     ForestRadioUi forest_radio_;
     void BuildClock();
+    void UpdateClockHeader(const tm& date, bool synced);
     void UpdateClock(const tm& date, bool synced, const char* time);
     lv_obj_t* calendar_ = nullptr;
     std::array<lv_obj_t*,42> dates_{};

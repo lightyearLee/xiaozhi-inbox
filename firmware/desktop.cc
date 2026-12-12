@@ -27,6 +27,8 @@ LV_FONT_DECLARE(clock_digits);
 namespace {
 constexpr int InboxIntervalSeconds = 5 * 60;
 constexpr int WeatherIntervalSeconds = 60 * 60;
+constexpr int ClockDateX = 37;
+constexpr int ClockDateWidth = 166;
 constexpr char feed_url[] = "https://api.github.com/repos/lightyearLee/xiaozhi-inbox/contents/xiaozhi/message.json?ref=main";
 constexpr char radio_url[] = "https://api.github.com/repos/lightyearLee/xiaozhi-inbox/contents/xiaozhi/radio.json?ref=main";
 constexpr char sky_url[] = "https://api.open-meteo.com/v1/forecast?latitude=39.92&longitude=116.44"
@@ -530,7 +532,16 @@ void Desktop::BuildClock() {
     auto battery = label(face_, 201, 2, 30, 23, muted, &font_awesome_20_4);
     lv_obj_set_style_text_align(battery, LV_TEXT_ALIGN_RIGHT, 0);
     display_->MirrorStatusIcons(wifi, battery);
-    date_label_ = label(face_, 37, 0, 166, 25, muted, &font_puhui_20_4);
+    constexpr int percent_right = 197, label_gap = 4;
+    constexpr char widest_percent[] = "100%";
+    const auto percent_width = lv_text_get_width(widest_percent, sizeof(widest_percent) - 1,
+                                                  &lv_font_montserrat_14, 0) + 2;
+    battery_percent_ = label(face_, percent_right - percent_width, 5, percent_width, 18,
+                             muted, &lv_font_montserrat_14);
+    lv_obj_set_style_text_align(battery_percent_, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_obj_add_flag(battery_percent_, LV_OBJ_FLAG_HIDDEN);
+    date_width_with_percent_ = percent_right - percent_width - label_gap - ClockDateX;
+    date_label_ = label(face_, ClockDateX, 0, ClockDateWidth, 25, muted, &font_puhui_20_4);
     lv_obj_set_style_text_align(date_label_, LV_TEXT_ALIGN_CENTER, 0);
     lunar_label_ = label(face_, 0, 24, 240, 26, muted, &font_puhui_20_4);
     lv_obj_set_style_text_align(lunar_label_, LV_TEXT_ALIGN_CENTER, 0);
@@ -565,11 +576,54 @@ void Desktop::BuildClock() {
     air_label_ = label(band, 13, 98, 108, 19, amber, &lv_font_montserrat_14);
     wind_label_ = label(band, 129, 96, 98, 22, cream, &font_puhui_20_4);
 }
+void Desktop::UpdateClockHeader(const tm& date, bool synced) {
+    int battery_level = -1;
+    bool charging = false, discharging = false;
+    if (!Board::GetInstance().GetBatteryLevel(battery_level, charging, discharging) ||
+        battery_level < 0 || battery_level > 100) {
+        battery_level = -1;
+    }
+
+    const int day = synced ? date.tm_year * 366 + date.tm_yday : -1;
+    if (day == clock_date_key_ && battery_level == clock_battery_level_) return;
+    if (day != clock_date_key_ || (battery_level >= 0) != (clock_battery_level_ >= 0)) {
+        constexpr const char* days[] = {"日","一","二","三","四","五","六"};
+        char date_text[64] = "等待校时";
+        if (synced) {
+            snprintf(date_text, sizeof(date_text), "%d月%d日  周%s",
+                     date.tm_mon + 1, date.tm_mday, days[date.tm_wday]);
+        }
+        clock_battery_fits_ = false;
+        if (battery_level >= 0) {
+            const auto fits = [this](const char* text) {
+                return lv_text_get_width(text, strlen(text), &font_puhui_20_4, 0) <= date_width_with_percent_;
+            };
+            if (fits(date_text)) {
+                clock_battery_fits_ = true;
+            } else if (synced) {
+                char compact[64];
+                snprintf(compact, sizeof(compact), "%d月%d日周%s",
+                         date.tm_mon + 1, date.tm_mday, days[date.tm_wday]);
+                if (fits(compact)) {
+                    snprintf(date_text, sizeof(date_text), "%s", compact);
+                    clock_battery_fits_ = true;
+                }
+            }
+        }
+        lv_obj_set_width(date_label_, clock_battery_fits_ ? date_width_with_percent_ : ClockDateWidth);
+        lv_label_set_text(date_label_, date_text);
+        clock_date_key_ = day;
+    }
+    clock_battery_level_ = battery_level;
+    if (clock_battery_fits_) {
+        lv_label_set_text_fmt(battery_percent_, "%d%%", battery_level);
+        lv_obj_remove_flag(battery_percent_, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(battery_percent_, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 void Desktop::UpdateClock(const tm& date, bool synced, const char* time) {
-    constexpr const char* days[] = {"日","一","二","三","四","五","六"};
-    char buf[64] = "等待校时";
-    if (synced) snprintf(buf, sizeof(buf), "%d月%d日  周%s", date.tm_mon + 1, date.tm_mday, days[date.tm_wday]);
-    lv_label_set_text(date_label_, buf);
     lv_label_set_text(lunar_label_, synced ? calendar_events::Format(date).c_str() : "");
     lv_label_set_text(time_label_, time);
     lv_label_set_text(weather_label_, weather_.c_str());
@@ -675,6 +729,7 @@ void Desktop::Tick(){
     forest_radio_.Hide();
     std::string render=head+'\n'+title+'\n'+body+'\n'+hint+'\n'+clock;
     lv_obj_remove_flag(panel_,LV_OBJ_FLAG_HIDDEN);
+    if (!clock.empty()) UpdateClockHeader(local, synced);
     if(render==last_render_)return;
     last_render_=std::move(render);
     if(!clock.empty()){

@@ -23,6 +23,32 @@ def replace(path, old, new):
         raise ValueError(f'Unexpected upstream content: {path}')
     target.write_text(text.replace(old, new))
 
+# Publish a valid percentage only after the existing ADC sample window fills.
+power_manager = 'main/boards/coolkit-xz-02/power_manager.h'
+replace(power_manager, '#include <vector>', '#include <atomic>\n#include <vector>')
+replace(power_manager, '    uint32_t battery_level_ = 0;',
+        '    std::atomic<int> battery_level_{-1};')
+replace(power_manager, '    bool is_charging_ = false;',
+        '    std::atomic<bool> is_charging_{false};')
+replace(power_manager, '        ESP_ERROR_CHECK(adc_oneshot_read(adc_handle_, ADC_CHANNEL_6, &adc_value));',
+        '''        const auto err = adc_oneshot_read(adc_handle_, ADC_CHANNEL_6, &adc_value);
+        if (err != ESP_OK) {
+            adc_values_.clear();
+            battery_level_.store(-1);
+            return; // Retry during the next battery tick.
+        }
+        int level = 0;''')
+replace(power_manager, '            battery_level_ = 0;', '            level = 0;')
+replace(power_manager, '            battery_level_ = 100;', '            level = 100;')
+replace(power_manager, '                battery_level_ = levels[i].level + ratio * (levels[i+1].level - levels[i].level);',
+        '                level = levels[i].level + ratio * (levels[i+1].level - levels[i].level);')
+replace(power_manager, '            bool new_low_battery_status = battery_level_ <= kLowBatteryLevel;',
+        '            battery_level_.store(level);\n            bool new_low_battery_status = level <= kLowBatteryLevel;')
+replace(power_manager, 'average: %ld level: %ld", adc_value, average_adc, battery_level_',
+        'average: %ld level: %d", adc_value, average_adc, battery_level_.load()')
+replace(power_manager, '    uint8_t GetBatteryLevel() {\n        return battery_level_;',
+        '    int GetBatteryLevel() {\n        return battery_level_.load();')
+
 replace('main/Kconfig.projbuild', '    config BOARD_TYPE_BREAD_COMPACT_WIFI\n',
         '    config BOARD_TYPE_COOLKIT_DESKTOP\n        bool "CoolKit XZ-02 Desktop"\n        depends on IDF_TARGET_ESP32S3\n    config BOARD_TYPE_BREAD_COMPACT_WIFI\n')
 replace('main/CMakeLists.txt', 'if(CONFIG_BOARD_TYPE_BREAD_COMPACT_WIFI)\n',
@@ -34,7 +60,7 @@ with (root / 'main/CMakeLists.txt').open('a') as f:
             '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/forest_story.rgb565" BINARY)\n'
             'endif()\n')
 replace('main/idf_component.yml', '  espressif/esp_codec_dev:', '  espressif/esp_audio_codec: ==2.6.2\n  espressif/esp_codec_dev:')
-replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.22")')
+replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.23")')
 # Official activation and conversation provisioning continue; a stock OTA would replace this UI.
 app = root / 'main/application.cc'
 text = app.read_text()

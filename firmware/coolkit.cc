@@ -297,7 +297,7 @@ public:
         charging = power_manager_->IsCharging();
         discharging = power_manager_->IsDischarging();
         level = power_manager_->GetBatteryLevel();
-        return true;
+        return level >= 0;
     }
 
     virtual void SetPowerSaveMode(bool enabled) override {

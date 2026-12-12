@@ -1,7 +1,7 @@
-name: CoolKit desktop firmware
+name: CoolKit clock battery test build
 on:
   push:
-    branches: [firmware/coolkit-desktop]
+    branches: [firmware/clock-battery-percent]
     paths: ['firmware/**', '.github/workflows/coolkit.yml']
 permissions:
   contents: read
@@ -44,34 +44,3 @@ jobs:
           name: coolkit-desktop
           path: images/
 
-  stage-ota:
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: coolkit-desktop
-          path: images
-      - run: |
-          cd images
-          sha256sum -c SHA256SUMS
-          version=$(python -c 'from pathlib import Path; print(Path("xiaozhi.bin").read_bytes()[48:80].split(bytes(1))[0].decode("ascii"))')
-          [[ "$version" =~ ^1[.]7[.]4-desktop[.][0-9]+$ ]]
-          revision=${version##*.}
-          if (( revision < 11 )); then exit 0; fi
-          gh auth setup-git
-          python ../firmware/stage_ota.py xiaozhi.bin "$GITHUB_REPOSITORY"
-          digest=$(sha256sum xiaozhi.bin | cut -c1-16)
-          tag="coolkit-ota-$version-$digest"
-          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$tag" xiaozhi.bin --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --title "CoolKit OTA candidate $version" --notes "OTA becomes available when the signed manifest is published." \
-              --prerelease --latest=false
-          fi
-        env:
-          GH_TOKEN: ${{ github.token }}
