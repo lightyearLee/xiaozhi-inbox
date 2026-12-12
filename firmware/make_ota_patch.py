@@ -13,9 +13,11 @@ def image(path):
     return path.read_bytes()
 
 
-def make_patch(base, target):
+def make_patch(base, target, *, index_stride=16):
     block = 16
-    index = {base[i:i + block]: i for i in range(0, len(base) - block + 1, block)}
+    if not 1 <= index_stride <= block:
+        raise ValueError("Invalid match index stride")
+    index = {base[i:i + block]: i for i in range(0, len(base) - block + 1, index_stride)}
     patch = bytearray(b"XZP1" + struct.pack("<I", len(target)))
     pos = literal = 0
     while pos + block <= len(target):
@@ -29,6 +31,12 @@ def make_patch(base, target):
             while (pos + length + stride <= len(target) and
                    target[pos + length:pos + length + stride] == base[start + length:start + length + stride]):
                 length += stride
+        # Recover bytes in the current literal before the first sampled match.
+        if index_stride < block:
+            while pos > literal and start > 0 and base[start - 1] == target[pos - 1]:
+                pos -= 1
+                start -= 1
+                length += 1
         if pos > literal:
             patch.extend(struct.pack("<BI", 2, pos - literal))
             patch.extend(target[literal:pos])

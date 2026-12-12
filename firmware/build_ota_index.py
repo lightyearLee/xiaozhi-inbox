@@ -51,7 +51,7 @@ def stage(target, bases, output):
         elf = base[176:208].hex()
         if any(x["base_elf"] == elf for x in index["patches"]):
             raise ValueError("Duplicate baseline")
-        patch = make_patch(base, target)
+        patch = make_patch(base, target, index_stride=4)
         if len(patch) > PATCH_LIMIT or len(patch) >= len(target):
             if required:
                 raise ValueError(f"{app_version(base)} cannot upgrade by legacy delta ({len(patch)} B)")

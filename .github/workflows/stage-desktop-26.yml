@@ -1,0 +1,60 @@
+name: Stage verified CoolKit desktop.26
+on:
+  push:
+    branches: [firmware/ota-26]
+    paths: ['.github/workflows/stage-desktop-26.yml']
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish-candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49021031677
+          name: coolkit-desktop
+          path: images
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49018628735
+          name: coolkit-desktop
+          path: base25
+      - name: Stage and verify immutable update files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd images && sha256sum -c SHA256SUMS)
+          echo "93e35c0aecfcf4e081962eca0d8aceb97e97b8148479ccc38caccc575fd66e75  images/xiaozhi.bin" | sha256sum -c
+          gh release download coolkit-ota-1.7.4-desktop.24-0ca8ad5ced89821e --repo "$GITHUB_REPOSITORY" -p xiaozhi.bin -O base24.bin
+          gh release download coolkit-ota-1.7.4-desktop.23-6a198e92ee5c5cec --repo "$GITHUB_REPOSITORY" -p xiaozhi.bin -O base23.bin
+          python firmware/build_ota_index.py images/xiaozhi.bin parts \
+            --base base24.bin 0ca8ad5ced89821ebe0be476b490bd4d058fc488cf18802913568e423f7062c2 required \
+            --base base23.bin 6a198e92ee5c5cec4e5574284b6d507d9c8641d7a106693ce2bd44dca3e83b5c optional \
+            --base base25/xiaozhi.bin 005c0f5057c6b4693dfa25b9309d68b060a000d8e1a394696c4733bd8b46f14a optional
+          dist=coolkit-files-93e35c0aecfcf4e0
+          remote="https://github.com/$GITHUB_REPOSITORY.git"
+          gh auth setup-git
+          if ! git ls-remote --exit-code "$remote" "refs/tags/$dist" >/dev/null; then
+            git -C parts init -q
+            git -C parts add .
+            git -C parts -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "Desktop.26 verified OTA files"
+            git -C parts push "$remote" "HEAD:refs/tags/$dist"
+          fi
+          git clone -q --depth=1 --branch "$dist" "$remote" returned
+          diff -r --exclude=.git parts returned
+          tag=coolkit-ota-1.7.4-desktop.26-93e35c0aecfcf4e0
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" images/xiaozhi.bin --repo "$GITHUB_REPOSITORY" --target 72fb017879c3c9bee51b91a037a09208462e5822 --prerelease --latest=false \
+              --title "CoolKit OTA 1.7.4-desktop.26" --notes "Verified differential download and resume, weak Wi-Fi recovery, and a new OTA screen for AIXZ-01."
+          fi
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" -p xiaozhi.bin -O returned.bin
+          cmp images/xiaozhi.bin returned.bin
+          gh release view "$tag" --json assets --repo "$GITHUB_REPOSITORY"
