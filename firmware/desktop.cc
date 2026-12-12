@@ -1,7 +1,6 @@
 #include "desktop.h"
 #include "desktop_ota.h"
 #include "story_radio.h"
-#include "calendar_events.h"
 #include "application.h"
 #include "audio_codec.h"
 #include "board.h"
@@ -22,13 +21,9 @@
 #include <freertos/task.h>
 
 LV_FONT_DECLARE(font_puhui_20_4);
-LV_FONT_DECLARE(font_awesome_20_4);
-LV_FONT_DECLARE(clock_digits);
 namespace {
 constexpr int InboxIntervalSeconds = 5 * 60;
 constexpr int WeatherIntervalSeconds = 60 * 60;
-constexpr int ClockDateX = 37;
-constexpr int ClockDateWidth = 166;
 constexpr char feed_url[] = "https://api.github.com/repos/lightyearLee/xiaozhi-inbox/contents/xiaozhi/message.json?ref=main";
 constexpr char radio_url[] = "https://api.github.com/repos/lightyearLee/xiaozhi-inbox/contents/xiaozhi/radio.json?ref=main";
 constexpr char sky_url[] = "https://api.open-meteo.com/v1/forecast?latitude=39.92&longitude=116.44"
@@ -182,7 +177,7 @@ std::string windText(double speed, const cJSON* direction) {
     if (force && cJSON_IsNumber(direction) && direction->valuedouble >= 0 && direction->valuedouble <= 360) {
         constexpr const char* names[]{"北","东北","东","东南","南","西南","西","西北"};
         from = names[static_cast<int>((direction->valuedouble + 22.5) / 45) % 8];
-        from += " ";
+        from += "风";
     }
     return from + std::to_string(force) + "级";
 }
@@ -212,10 +207,12 @@ std::string temperatureRange(double low, double high) {
 
 struct ForecastDay {
     std::string date, condition, range;
+    int code = -1;
 };
 
 struct WeatherReading {
-    std::string text, stamp, range, wind;
+    std::string temperature, stamp, range, wind;
+    int code = -1;
     ForecastDay tomorrow;
 };
 
@@ -226,13 +223,14 @@ bool readOpenMeteo(const std::string& raw, time_t now, const std::string& today,
     const auto* temp = field(current, "temperature_2m");
     const auto* code = field(current, "weather_code");
     const auto stamp = stringValue(field(current, "time")).substr(0, 16);
-    if (!validTemperature(temp) || !cJSON_IsNumber(code) || stamp.size() != 16) return false;
+    if (!validTemperature(temp) || !cJSON_IsNumber(code) || stamp.size() != 16 || stamp.substr(0,10) != today) return false;
     if (stamp < forecastTime(now - 2*3600, false, "%Y-%m-%dT%H:%M") ||
         stamp > forecastTime(now + 30*60, false, "%Y-%m-%dT%H:%M")) {
         ESP_LOGW("Desktop", "Discarding stale forecast timestamp %.16s", stamp.c_str());
         return false;
     }
-    w.text = std::string(sky(code->valueint)) + " " + std::to_string(lround(temp->valuedouble)) + "°C";
+    w.code = code->valueint;
+    w.temperature = std::to_string(lround(temp->valuedouble)) + "°";
     w.stamp = stamp;
     const auto* daily = field(j.get(), "daily");
     const auto* dates = field(daily, "time");
@@ -248,7 +246,7 @@ bool readOpenMeteo(const std::string& raw, time_t now, const std::string& today,
         } else {
             const auto* condition = cJSON_GetArrayItem(field(daily, "weather_code"), i);
             if (cJSON_IsNumber(condition) && condition->valueint >= 0 && condition->valueint <= 99)
-                w.tomorrow = {day, sky(condition->valueint), std::move(range)};
+                w.tomorrow = {day, sky(condition->valueint), std::move(range), condition->valueint};
         }
     }
     const auto* speed = field(current, "wind_speed_10m");
@@ -296,8 +294,8 @@ void readMetNorway(const std::string& raw, time_t now, time_t midnight, const st
         if (validTemperature(temp)) {
             if (stamp == hour) {
                 const auto code = metSky(data);
-                w.text = code >= 0 ? std::string(sky(code)) + " " : "";
-                w.text += std::to_string(lround(temp->valuedouble)) + "°C";
+                w.code = code;
+                w.temperature = std::to_string(lround(temp->valuedouble)) + "°";
                 w.stamp = forecastTime(now, false, "%Y-%m-%dT%H:00");
                 const auto* speed = field(details, "wind_speed");
                 if (cJSON_IsNumber(speed) && speed->valuedouble >= 0)
@@ -319,7 +317,7 @@ void readMetNorway(const std::string& raw, time_t now, time_t midnight, const st
         cursor = end + 1;
     }
     if (samples == 24 && tomorrow_code >= 0)
-        w.tomorrow = {tomorrow, sky(tomorrow_code), temperatureRange(low, high)};
+        w.tomorrow = {tomorrow, sky(tomorrow_code), temperatureRange(low, high), tomorrow_code};
 }
 }
 
@@ -346,22 +344,26 @@ bool Desktop::RefreshWeather() {
 
     std::lock_guard<std::mutex> lock(mutex_);
     if (!w.stamp.empty()) {
-        if (!w.range.empty() || today != weather_day_) weather_range_ = w.range.empty() ? "--" : std::move(w.range);
-        weather_day_ = today;
-        weather_ = std::move(w.text);
-        weather_time_ = w.stamp.substr(11, 5);
-        wind_ = w.wind.empty() ? "--" : std::move(w.wind);
+        auto& current = forecast_;
+        if (!w.range.empty() || current.day != today) current.range = std::move(w.range);
+        current.day = today;
+        current.temperature = std::move(w.temperature);
+        current.code = w.code;
+        current.observation = w.stamp.substr(11, 5);
+        current.wind = std::move(w.wind);
+        current.updated = now;
         ESP_LOGI("Desktop", "Weather updated via %s: %s %s",
-                 primary ? "Open-Meteo" : "MET Norway", w.stamp.c_str(), weather_.c_str());
+                 primary ? "Open-Meteo" : "MET Norway", w.stamp.c_str(), current.temperature.c_str());
     }
-    if (!w.tomorrow.date.empty()) {
-        tomorrow_day_ = std::move(w.tomorrow.date);
-        tomorrow_weather_ = std::move(w.tomorrow.condition);
-        tomorrow_range_ = std::move(w.tomorrow.range);
-        ESP_LOGI("Desktop", "Tomorrow %s: %s %s", tomorrow_day_.c_str(),
-                 tomorrow_weather_.c_str(), tomorrow_range_.c_str());
+    const bool next_ready = w.tomorrow.date == tomorrow;
+    if (next_ready) {
+        forecast_.next_day = std::move(w.tomorrow.date);
+        forecast_.next_sky = std::move(w.tomorrow.condition);
+        forecast_.next_code = w.tomorrow.code;
+        forecast_.next_range = std::move(w.tomorrow.range);
+        forecast_.next_updated = now;
     }
-    return !w.stamp.empty() && tomorrow_day_ == tomorrow;
+    return !w.stamp.empty() && next_ready;
 }
 
 bool Desktop::RefreshAir() {
@@ -371,7 +373,8 @@ bool Desktop::RefreshAir() {
     auto aqi = field(field(j.get(),"current"),"us_aqi");
     if (!cJSON_IsNumber(aqi) || aqi->valuedouble < 0 || aqi->valuedouble >= 1000) return false;
     std::lock_guard<std::mutex> lock(mutex_);
-    air_quality_ = std::to_string(lround(aqi->valuedouble));
+    forecast_.aqi = lround(aqi->valuedouble);
+    forecast_.air_updated = time(nullptr);
     return true;
 }
 void Desktop::Poll() {
@@ -491,174 +494,12 @@ void Desktop::Start(Display* display, std::function<void()> wake_display, std::f
         title_=label(panel_,10,39,222,28,0xe4bc78,&font_puhui_20_4);
         body_=label(panel_,10,74,220,130,0xf7f5da,&font_puhui_20_4);
         hint_=label(panel_,10,209,226,29,0xa8c9b8,&font_puhui_20_4);
-        calendar_ = lv_obj_create(panel_);
-        lv_obj_remove_style_all(calendar_);
-        lv_obj_set_pos(calendar_, 4, 44);
-        lv_obj_set_size(calendar_, 232, 161);
-        lv_obj_remove_flag(calendar_, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_flag(calendar_, LV_OBJ_FLAG_HIDDEN);
-        const char* weekdays[] = {"一","二","三","四","五","六","日"};
-        for (int col = 0; col < 7; ++col) {
-            auto day = label(calendar_, col*33, 0, 31, 24, 0xa8c9b8, &font_puhui_20_4);
-            lv_label_set_text(day, weekdays[col]);
-            lv_obj_set_style_text_align(day, LV_TEXT_ALIGN_CENTER, 0);
-        }
-        for (size_t i = 0; i < dates_.size(); ++i) {
-            auto day = label(calendar_, (i%7)*33+2, 26+(i/7)*22, 27, 21, 0xf7f5da, &lv_font_montserrat_14);
-            lv_obj_set_style_text_align(day, LV_TEXT_ALIGN_CENTER, 0);
-            lv_obj_set_style_pad_top(day, 2, 0);
-            lv_obj_set_style_radius(day, 7, 0);
-            lv_obj_set_style_bg_color(day, lv_color_hex(0xe4bc78), 0);
-            dates_[i] = day;
-        }
-        BuildClock();
+        forest_clock_.Build(panel_);
+        display_->MirrorStatusIcons(forest_clock_.WifiIcon(), nullptr);
         forest_radio_.Build(panel_, display_);
         lv_timer_create([](lv_timer_t* t){static_cast<Desktop*>(lv_timer_get_user_data(t))->Tick();},200,this);
     }
     xTaskCreate([](void* arg){static_cast<Desktop*>(arg)->Poll();},"desk-net",8192,this,2,nullptr);
-}
-void Desktop::BuildClock() {
-    constexpr int paper = 0xf6f1e7, ink = 0x202827, muted = 0x53615c;
-    constexpr int cream = 0xf8f4ec, amber = 0xf5bd84, dim = 0xb9c6bf;
-    face_ = lv_obj_create(panel_);
-    lv_obj_remove_style_all(face_);
-    lv_obj_set_size(face_, 240, 240);
-    lv_obj_remove_flag(face_, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_bg_color(face_, lv_color_hex(paper), 0);
-    lv_obj_set_style_bg_opa(face_, LV_OPA_COVER, 0);
-    lv_obj_add_flag(face_, LV_OBJ_FLAG_HIDDEN);
-
-    auto wifi = label(face_, 9, 2, 28, 23, muted, &font_awesome_20_4);
-    auto battery = label(face_, 201, 2, 30, 23, muted, &font_awesome_20_4);
-    lv_obj_set_style_text_align(battery, LV_TEXT_ALIGN_RIGHT, 0);
-    display_->MirrorStatusIcons(wifi, battery);
-    constexpr int percent_right = 197, label_gap = 4;
-    constexpr char widest_percent[] = "100%";
-    const auto percent_width = lv_text_get_width(widest_percent, sizeof(widest_percent) - 1,
-                                                  &lv_font_montserrat_14, 0) + 2;
-    battery_percent_ = label(face_, percent_right - percent_width, 5, percent_width, 18,
-                             muted, &lv_font_montserrat_14);
-    lv_obj_set_style_text_align(battery_percent_, LV_TEXT_ALIGN_RIGHT, 0);
-    lv_obj_add_flag(battery_percent_, LV_OBJ_FLAG_HIDDEN);
-    date_width_with_percent_ = percent_right - percent_width - label_gap - ClockDateX;
-    date_label_ = label(face_, ClockDateX, 0, ClockDateWidth, 25, muted, &font_puhui_20_4);
-    lv_obj_set_style_text_align(date_label_, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_letter_space(date_label_, 0, 0);
-    lv_obj_set_style_text_letter_space(battery_percent_, 0, 0);
-    lunar_label_ = label(face_, 0, 24, 240, 26, muted, &font_puhui_20_4);
-    lv_obj_set_style_text_align(lunar_label_, LV_TEXT_ALIGN_CENTER, 0);
-    time_label_ = label(face_, 0, 50, 240, 60, ink, &clock_digits);
-    lv_obj_set_style_text_align(time_label_, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_text_letter_space(time_label_, 3, 0);
-
-    auto band = lv_obj_create(face_);
-    lv_obj_remove_style_all(band);
-    lv_obj_remove_flag(band, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_pos(band, 0, 122);
-    lv_obj_set_size(band, 240, 118);
-    lv_obj_set_style_bg_color(band, lv_color_hex(ink), 0);
-    lv_obj_set_style_bg_opa(band, LV_OPA_COVER, 0);
-    lv_label_set_text(label(band, 13, 1, 120, 25, cream, &font_puhui_20_4), "北京朝阳");
-    weather_time_label_ = label(band, 155, 6, 72, 18, dim, &lv_font_montserrat_14);
-    lv_obj_set_style_text_align(weather_time_label_, LV_TEXT_ALIGN_RIGHT, 0);
-
-    lv_label_set_text(label(band, 13, 28, 100, 24, dim, &font_puhui_20_4), "今日");
-    lv_label_set_text(label(band, 129, 28, 98, 24, dim, &font_puhui_20_4), "明日");
-    weather_label_ = label(band, 13, 50, 105, 25, cream, &font_puhui_20_4);
-    tomorrow_weather_label_ = label(band, 129, 50, 98, 25, cream, &font_puhui_20_4);
-    range_label_ = label(band, 13, 74, 105, 19, dim, &lv_font_montserrat_14);
-    tomorrow_range_label_ = label(band, 129, 74, 98, 19, dim, &lv_font_montserrat_14);
-
-    auto divider = lv_obj_create(band);
-    lv_obj_remove_style_all(divider);
-    lv_obj_set_pos(divider, 13, 94);
-    lv_obj_set_size(divider, 214, 1);
-    lv_obj_set_style_bg_opa(divider, LV_OPA_COVER, 0);
-    lv_obj_set_style_bg_color(divider, lv_color_hex(muted), 0);
-    air_label_ = label(band, 13, 98, 108, 19, amber, &lv_font_montserrat_14);
-    wind_label_ = label(band, 129, 96, 98, 22, cream, &font_puhui_20_4);
-}
-void Desktop::UpdateClockHeader(const tm& date, bool synced) {
-    int battery_level = -1;
-    bool charging = false, discharging = false;
-    if (!Board::GetInstance().GetBatteryLevel(battery_level, charging, discharging) ||
-        battery_level < 0 || battery_level > 100) {
-        battery_level = -1;
-    }
-
-    const int day = synced ? date.tm_year * 366 + date.tm_yday : -1;
-    if (day == clock_date_key_ && battery_level == clock_battery_level_) return;
-    if (day != clock_date_key_ || (battery_level >= 0) != (clock_battery_level_ >= 0)) {
-        constexpr const char* days[] = {"日","一","二","三","四","五","六"};
-        char date_text[64] = "等待校时";
-        if (synced) {
-            snprintf(date_text, sizeof(date_text), "%d月%d日  周%s",
-                     date.tm_mon + 1, date.tm_mday, days[date.tm_wday]);
-        }
-        clock_battery_fits_ = false;
-        if (battery_level >= 0) {
-            const auto fits = [this](const char* text) {
-                return lv_text_get_width(text, strlen(text), &font_puhui_20_4, 0) <= date_width_with_percent_;
-            };
-            if (fits(date_text)) {
-                clock_battery_fits_ = true;
-            } else if (synced) {
-                char compact[64];
-                snprintf(compact, sizeof(compact), "%d月%d日周%s",
-                         date.tm_mon + 1, date.tm_mday, days[date.tm_wday]);
-                if (!fits(compact)) {
-                    snprintf(compact, sizeof(compact), "%d/%d 周%s",
-                             date.tm_mon + 1, date.tm_mday, days[date.tm_wday]);
-                }
-                if (fits(compact)) {
-                    snprintf(date_text, sizeof(date_text), "%s", compact);
-                    clock_battery_fits_ = true;
-                }
-            }
-        }
-        lv_obj_set_width(date_label_, clock_battery_fits_ ? date_width_with_percent_ : ClockDateWidth);
-        lv_label_set_text(date_label_, date_text);
-        clock_date_key_ = day;
-    }
-    clock_battery_level_ = battery_level;
-    if (clock_battery_fits_) {
-        lv_label_set_text_fmt(battery_percent_, "%d%%", battery_level);
-        lv_obj_remove_flag(battery_percent_, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_add_flag(battery_percent_, LV_OBJ_FLAG_HIDDEN);
-    }
-}
-
-void Desktop::UpdateClock(const tm& date, bool synced, const char* time) {
-    lv_label_set_text(lunar_label_, synced ? calendar_events::Format(date).c_str() : "");
-    lv_label_set_text(time_label_, time);
-    lv_label_set_text(weather_label_, weather_.c_str());
-    lv_label_set_text(range_label_, weather_range_.c_str());
-    lv_label_set_text(weather_time_label_, weather_time_.c_str());
-    const bool have_tomorrow = synced && tomorrow_day_ == forecastTime(nextMidnight(date), false, "%Y-%m-%d");
-    lv_label_set_text(tomorrow_weather_label_, have_tomorrow ? tomorrow_weather_.c_str() : "待更新");
-    lv_label_set_text(tomorrow_range_label_, have_tomorrow ? tomorrow_range_.c_str() : "--");
-    lv_label_set_text(air_label_, ("US AQI " + air_quality_).c_str());
-    lv_label_set_text(wind_label_, wind_.c_str());
-}
-void Desktop::UpdateCalendar(const tm& date) {
-    const int key = date.tm_year * 366 + date.tm_yday;
-    if (calendar_day_ == key) return;
-    calendar_day_ = key;
-    const int first = ((date.tm_wday - (date.tm_mday-1)%7 + 13) % 7);
-    tm end = date;
-    ++end.tm_mon;
-    end.tm_mday = 0;
-    mktime(&end);
-    for (size_t i = 0; i < dates_.size(); ++i) {
-        const int day = static_cast<int>(i) - first + 1;
-        const bool today = day == date.tm_mday;
-        auto cell = dates_[i];
-        const std::string number = day >= 1 && day <= end.tm_mday ? std::to_string(day) : "";
-        lv_label_set_text(cell, number.c_str());
-        lv_obj_set_style_text_color(cell, lv_color_hex(today ? 0x102825 : 0xf7f5da), 0);
-        lv_obj_set_style_bg_opa(cell, today ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-    }
 }
 void Desktop::Tick(){
     std::unique_lock<std::mutex> lock(mutex_,std::try_to_lock);
@@ -677,11 +518,22 @@ void Desktop::Tick(){
     }
     const uint32_t elapsed=lv_tick_elaps(page_tick_);
     if(page_==Page::Month && elapsed>=20000)page_=Page::Home;
-    std::string head,title,body,hint,clock;
+    std::string head,title,body,hint;
     time_t now=time(nullptr);tm local{};localtime_r(&now,&local);bool synced=local.tm_year>=125;
     char buf[160],hm[8]="--:--";if(synced)strftime(hm,sizeof(hm),"%H:%M",&local);
     bool alert=page_==Page::Home && !pending_.empty();
     bool month=!ringing && page_==Page::Month;
+    const bool home = !ringing && page_ == Page::Home && !alert && !StoryRadio::Enabled();
+    lv_obj_remove_flag(panel_,LV_OBJ_FLAG_HIDDEN);
+    if (month || home) {
+        forest_radio_.Hide();
+        int level = -1;
+        bool charging = false, discharging = false;
+        if (!Board::GetInstance().GetBatteryLevel(level,charging,discharging)) level = -1;
+        forest_clock_.Show(local,synced,now,forecast_,month,level,charging);
+        return;
+    }
+    forest_clock_.Hide();
     if (ringing) {
         head = hm;
         title = ringing_[0] ? "闹钟" : "倒计时";
@@ -694,13 +546,6 @@ void Desktop::Tick(){
         body = update.message;
         hint = DesktopOta::Installing() ? "请保持供电" : update.busy ? "请稍等" :
                update.ready ? "按 BOOT 安装" : "按 BOOT 检查";
-    } else if(month){
-        head="月历";hint="长按 BOOT 查更新";
-        if(synced){
-            snprintf(buf,sizeof(buf),"%d 年 %d 月",local.tm_year+1900,local.tm_mon+1);head=buf;
-            UpdateCalendar(local);
-
-        }else title="等待校时";
     }else if(page_==Page::List){
         snprintf(buf,sizeof(buf),"消息列表   %u 条",(unsigned)snapshot_.size());head=buf;
         if(snapshot_.empty())body=have_snapshot_?"当前没有消息":"等待同步";
@@ -720,35 +565,16 @@ void Desktop::Tick(){
         for(size_t i=start;i<std::min(start+rows,lines.size());++i){if(i>start)body+='\n';body+=lines[i];}
         if (alert && pending_.size()>1) body+="\n下一条 "+wrap(pending_[1].title,7)[0];
         hint=alert?"BOOT 确认当前提醒":"BOOT 返回列表";
-    }else if(StoryRadio::Enabled()){
-        lv_obj_remove_flag(panel_, LV_OBJ_FLAG_HIDDEN);
+    }else{
         forest_radio_.Show(hm, StoryRadio::GetPlayback(),
                            Board::GetInstance().GetAudioCodec()->output_volume());
         last_render_.clear();
         return;
-    }else{
-        clock=hm;
-        head=std::to_string(local.tm_year)+"/"+std::to_string(local.tm_yday);
-        body=weather_;
-        hint=weather_range_+"\n"+weather_time_+"\n"+air_quality_+"\n"+wind_+"\n"+tomorrow_day_+"\n"+tomorrow_weather_+"\n"+tomorrow_range_;
     }
     forest_radio_.Hide();
-    std::string render=head+'\n'+title+'\n'+body+'\n'+hint+'\n'+clock;
-    lv_obj_remove_flag(panel_,LV_OBJ_FLAG_HIDDEN);
-    if (!clock.empty()) UpdateClockHeader(local, synced);
+    std::string render=head+'\n'+title+'\n'+body+'\n'+hint;
     if(render==last_render_)return;
     last_render_=std::move(render);
-    if(!clock.empty()){
-        UpdateClock(local,synced,hm);
-        lv_obj_remove_flag(face_,LV_OBJ_FLAG_HIDDEN);
-        return;
-    }
-    lv_obj_add_flag(face_,LV_OBJ_FLAG_HIDDEN);
-    if(month && synced) lv_obj_remove_flag(calendar_,LV_OBJ_FLAG_HIDDEN);
-    else lv_obj_add_flag(calendar_,LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_y(body_,month?68:74);
-    lv_obj_set_height(body_,month?139:130);
-    lv_obj_set_style_text_font(body_,month?&lv_font_montserrat_14:&font_puhui_20_4,0);
     lv_label_set_text(header_,head.c_str());lv_label_set_text(title_,title.c_str());
     lv_label_set_text(body_,body.c_str());lv_label_set_text(hint_,hint.c_str());
 }

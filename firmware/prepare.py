@@ -1,5 +1,6 @@
 """Apply the desktop overlay to a fresh copy of the pinned Xiaozhi 1.7.4 source."""
 from pathlib import Path
+from forest_art import generate
 import shutil
 import sys
 
@@ -9,7 +10,8 @@ board = root / 'main/boards/coolkit-xz-02'
 board.mkdir(exist_ok=False)
 for name in ['config.h', 'power_manager.h']:
     shutil.copy(root / 'main/boards/xingzhi-cube-1.54tft-wifi' / name, board / name)
-for name in ['coolkit.cc', 'desktop.h', 'desktop.cc', 'reminder_tools.cc', 'clock_digits.c',
+generate(board / 'forest_clock.bin')
+for name in ['forest_clock.cc', 'forest_clock.h', 'coolkit.cc', 'desktop.h', 'desktop.cc', 'reminder_tools.cc', 'clock_digits.c',
              'lunar_date.h', 'calendar_events.h', 'solar_term_dates.h', 'desktop_ota.h', 'desktop_ota.cc', 'ota_public.pem', 'story_radio.h', 'story_radio.cc', 'minimp3.h', 'muse_display.h', 'muse_display.cc', 'muse_faces.bgra', 'forest_radio_ui.cc', 'forest_radio_ui.h', 'forest_story.rgb565']:
     shutil.copy(src / name, board / name)
 
@@ -57,10 +59,11 @@ with (root / 'main/CMakeLists.txt').open('a') as f:
     f.write('\nif(CONFIG_BOARD_TYPE_COOLKIT_DESKTOP)\n'
             '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/muse_faces.bgra" BINARY)\n'
             '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/ota_public.pem" TEXT)\n'
+            '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/forest_clock.bin" BINARY)\n'
             '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/forest_story.rgb565" BINARY)\n'
             'endif()\n')
 replace('main/idf_component.yml', '  espressif/esp_codec_dev:', '  espressif/esp_audio_codec: ==2.6.2\n  espressif/esp_codec_dev:')
-replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.23")')
+replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.24")')
 # Official activation and conversation provisioning continue; a stock OTA would replace this UI.
 app = root / 'main/application.cc'
 text = app.read_text()
@@ -79,7 +82,7 @@ replace('main/display/display.cc', 'void Display::UpdateStatusBar(bool update_al
     network_mirrors_[radio] = network;
     battery_mirrors_[radio] = battery;
     if (network_icon_) lv_label_set_text(network, network_icon_);
-    if (battery_icon_) lv_label_set_text(battery, battery_icon_);
+    if (battery && battery_icon_) lv_label_set_text(battery, battery_icon_);
 }
 
 void Display::UpdateStatusBar(bool update_all) {""")
