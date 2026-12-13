@@ -20,6 +20,9 @@ extern const uint8_t art[] asm("_desktop_pixels");
 
 namespace {
 constexpr int Cream = 0xfff4d6, Mint = 0x85f6bf, Amber = 0xffce73, Ink = 0x061625;
+int SkySlot(int hour) {
+    return hour<6 || hour>=19 ? 3 : hour<9 ? 0 : hour<17 ? 1 : 2;
+}
 constexpr int CellWidth = 42;
 constexpr int SceneBytes = 512 + 240*240;
 constexpr int IconBytes = 24*24*4;
@@ -164,6 +167,25 @@ void ForestClock::Build(lv_obj_t* parent) {
     Visible(month_,false);
 }
 
+// Both views use the same persistent RGB565 pixels. Only the visible
+// view selects the scene. The calendar masks sky details behind its grid.
+bool ForestClock::AttachDialogue(lv_obj_t* container) {
+    if (!container || !landscape_.data) return false;
+    dialogue_ = container;
+    Dialogue(time(nullptr));
+    lv_obj_set_style_bg_image_src(container, &landscape_, 0);
+    lv_obj_set_style_bg_image_opa(container, LV_OPA_COVER, 0);
+    return true;
+}
+
+void ForestClock::Dialogue(time_t now) {
+    if (!dialogue_ || (dialogue_minute_ == now/60 && theme_ >= 0 && theme_ < 4)) return;
+    dialogue_minute_ = now/60;
+    tm local{};
+    localtime_r(&now, &local);
+    Background(SkySlot(local.tm_year >= 125 ? local.tm_hour : 0));
+}
+
 void ForestClock::Background(int theme) {
     if (theme == theme_ || !landscape_.data) return;
     theme_ = theme;
@@ -178,6 +200,7 @@ void ForestClock::Background(int theme) {
     }
     lv_image_set_src(scene_,&landscape_);
     lv_obj_invalidate(scene_);
+    if (dialogue_ && theme < 4) lv_obj_invalidate(dialogue_);
 }
 
 void ForestClock::Battery(int percent, bool charging) {
@@ -296,11 +319,7 @@ void ForestClock::Show(const tm& date, bool synced, time_t now, const DeskForeca
         Set(moon_,caption.c_str());
     }
     const int minute=synced ? date.tm_hour*60+date.tm_min : -1;
-    if (change || minute_ != minute) {
-        const int hour = synced ? date.tm_hour : 0;
-        const int slot = hour<6 || hour>=19 ? 3 : hour<9 ? 0 : hour<17 ? 1 : 2;
-        Background(slot + (month ? 4 : 0));
-    }
+    Background(SkySlot(synced ? date.tm_hour : 0) + (month ? 4 : 0));
     if (month) {
         int phase=(lv_tick_elaps(month_since_)/5000)%2;
         if (phase!=phase_) {

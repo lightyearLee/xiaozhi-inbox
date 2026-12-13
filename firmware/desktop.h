@@ -15,9 +15,10 @@
 #include <string>
 #include <vector>
 enum class DeskKey { Boot, BootLong, Prev, Next, Calendar, List };
+class MuseDisplay;
 class Desktop {
 public:
-    void Start(Display* display, std::function<void()> wake_display, std::function<bool(bool)> update_standby);
+    void Start(MuseDisplay* display, std::function<void()> wake_display, std::function<bool(bool)> update_standby);
     bool Press(DeskKey key);
 private:
     enum class Page { Home, Month, Update, List, Detail };

@@ -1,7 +1,7 @@
-name: CoolKit desktop 31 adaptive live reserve and Muse
+name: CoolKit desktop 32 Muse forest
 on:
   push:
-    branches: [firmware/desktop-31]
+    branches: [firmware/desktop-32]
     paths: ['firmware/**', '.github/workflows/coolkit.yml']
 permissions:
   contents: read
@@ -48,5 +48,77 @@ jobs:
           path: images/
       - uses: actions/upload-artifact@v4
         with:
-          name: desktop-31-symbols
+          name: desktop-32-symbols
           path: upstream/build/xiaozhi.elf
+  stage:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: coolkit-desktop
+          path: candidate
+      - name: Verify the OTA image and stage release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd candidate && sha256sum --check SHA256SUMS)
+          gh run download 49060447496 --name coolkit-desktop --dir baseline
+          (cd baseline && sha256sum --check SHA256SUMS)
+          cmp baseline/partition-table.bin candidate/partition-table.bin
+          python3 - <<'PY'
+          import hashlib
+          import struct
+          from pathlib import Path
+          def models(path):
+              data = Path(path).read_bytes()
+              assert struct.unpack_from("<I", data)[0] == 1
+              assert data[4:36].rstrip(b"\0") == b"wn9_nihaoxiaozhi_tts"
+              assert struct.unpack_from("<I", data, 36)[0] == 3
+              entries = {}
+              for i in range(3):
+                  name, offset, size = struct.unpack_from("<32sII", data, 40 + 40*i)
+                  assert 160 <= offset < offset + size <= len(data)
+                  entries[name.rstrip(b"\0")] = data[offset:offset+size]
+              assert entries.keys() == {b"_MODEL_INFO_", b"wn9_index", b"wn9_data"}
+              return entries
+          assert models("baseline/srmodels.bin") == models("candidate/srmodels.bin")
+          app = Path("candidate/xiaozhi.bin").read_bytes()
+          assert app[48:80].rstrip(b"\0") == b"1.7.4-desktop.32"
+          assert Path("firmware/muse_faces.bgra").read_bytes() in app
+          PY
+          gh release download coolkit-ota-1.7.4-desktop.26-93e35c0aecfcf4e0 -p xiaozhi.bin -O base26.bin
+          gh release download coolkit-ota-1.7.4-desktop.29-a7e7d4f03d076438 -p xiaozhi.bin -O base29.bin
+          python3 firmware/build_ota_index.py candidate/xiaozhi.bin parts \
+            --base baseline/xiaozhi.bin 3ce4a6e6d671be8649b25a32171a7af482b0295d0734161df7ee538bfe81cae5 required \
+            --base base26.bin 93e35c0aecfcf4e081962eca0d8aceb97e97b8148479ccc38caccc575fd66e75 required \
+            --base base29.bin a7e7d4f03d0764382129f3f23f55af147e607ac73b3d877972b73df819790517 optional | tee ota-meta.json
+          sha=$(sha256sum candidate/xiaozhi.bin | cut -d' ' -f1)
+          parts_tag=coolkit-files-${sha:0:16}
+          release_tag=coolkit-ota-1.7.4-desktop.32-${sha:0:16}
+          # Publish the immutable download files. The signed OTA manifest is published separately.
+          if ! git ls-remote --exit-code origin "refs/tags/$parts_tag" >/dev/null; then
+            git -C parts init --quiet
+            git -C parts add .
+            git -C parts -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -qm "OTA files for desktop.32"
+            git fetch --no-tags parts HEAD
+            git push origin "FETCH_HEAD:refs/tags/$parts_tag"
+          fi
+          if ! gh release view "$release_tag" --json tagName >/dev/null 2>&1; then
+            gh release create "$release_tag" candidate/xiaozhi.bin --target "$GITHUB_SHA" --latest=false \
+              --title "CoolKit XZ-02 1.7.4-desktop.32" --notes "Muse 森林昼夜对话界面与新版头像。"
+          fi
+          gh release view "$release_tag" --json tagName,url,assets > release.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-32-ota-metadata
+          path: |
+            ota-meta.json
+            release.json
+            parts/index-v1.json

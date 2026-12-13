@@ -18,6 +18,8 @@ public:
     void Show(const tm& date, bool synced, time_t now, const DeskForecast& weather,
               bool calendar, int battery, bool charging, const std::string& reminder={});
     void Hide();
+    bool AttachDialogue(lv_obj_t* container);
+    void Dialogue(time_t now);
 
 private:
     lv_obj_t *root_, *scene_, *wifi_, *heading_, *moon_, *clock_, *month_, *time_;
@@ -26,6 +28,8 @@ private:
     std::array<lv_obj_t*,2> conditions_{}, icons_{}, ranges_{};
     std::array<lv_obj_t*,42> dates_{}, marks_{};
     lv_image_dsc_t landscape_{};
+    lv_obj_t* dialogue_ = nullptr;
+    time_t dialogue_minute_ = -1;
     std::array<lv_image_dsc_t,8> sprites_{};
     int theme_ = -1, last_level_ = -2, date_key_ = -2, minute_ = -1;
     bool last_charge_ = false, calendar_ = false;

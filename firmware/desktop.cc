@@ -1,4 +1,5 @@
 #include "desktop.h"
+#include "muse_display.h"
 #include "network_notice.h"
 #include <wifi_station.h>
 #include "desktop_ota.h"
@@ -574,7 +575,7 @@ bool Desktop::Press(DeskKey key){
     }else return false;
     page_tick_=lv_tick_get();return true;
 }
-void Desktop::Start(Display* display, std::function<void()> wake_display, std::function<bool(bool)> update_standby){
+void Desktop::Start(MuseDisplay* display, std::function<void()> wake_display, std::function<bool(bool)> update_standby){
     wake_display_ = std::move(wake_display);
     update_standby_ = std::move(update_standby);
     display_=display;Restore();setenv("TZ","CST-8",1);tzset();
@@ -587,6 +588,7 @@ void Desktop::Start(Display* display, std::function<void()> wake_display, std::f
         lv_obj_set_style_bg_opa(panel_,LV_OPA_COVER,0);lv_obj_remove_flag(panel_,LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(panel_,LV_OBJ_FLAG_HIDDEN);
         forest_clock_.Build(panel_);
+        display->AttachForest(forest_clock_);
         display_->MirrorStatusIcons(forest_clock_.WifiIcon(), nullptr);
         forest_radio_.Build(panel_, display_);
         ota_ui_.Build(panel_);
@@ -625,6 +627,7 @@ void Desktop::Tick(){
         inbox_ui_.Hide();
         reminder_ui_.Hide();
         timer_view_until_=0;
+        forest_clock_.Dialogue(time(nullptr));
         lv_obj_add_flag(panel_, LV_OBJ_FLAG_HIDDEN);
         return;
     }

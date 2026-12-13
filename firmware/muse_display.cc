@@ -1,11 +1,14 @@
 #include "muse_display.h"
 #include "forest_theme.h"
+#include "forest_clock.h"
 #include "font_awesome_symbols.h"
 
 #include <array>
 #include <string_view>
 
 #include "application.h"
+
+extern const uint8_t muse_pixels[] asm("_binary_muse_faces_bgra_start");
 
 namespace {
 enum class Face { Listening, Thinking, Speaking, Happy, Surprised, Sleepy };
@@ -16,7 +19,6 @@ constexpr int SubtitleTop = FaceTop + FaceSize + 6;
 constexpr int SubtitleHeight = 76;
 constexpr int FaceStride = FaceSize * 4;
 constexpr int FaceBytes = FaceStride * FaceSize;
-extern const uint8_t muse_pixels[] asm("_binary_muse_faces_bgra_start");
 
 const auto Images = [] {
     std::array<lv_image_dsc_t, 6> images{};
@@ -56,6 +58,27 @@ Face SelectFace(std::string_view emotion) {
 void ScrollSubtitle(void* object, int32_t offset) {
     lv_obj_scroll_to_y(static_cast<lv_obj_t*>(object), offset, LV_ANIM_OFF);
 }
+}
+
+// Called under the display lock once the clock has allocated its scene.
+void MuseDisplay::AttachForest(ForestClock& clock) {
+    if (!clock.AttachDialogue(container_)) return;
+    for (auto* part : {status_bar_, content_})
+        lv_obj_set_style_bg_opa(part, LV_OPA_TRANSP, 0);
+
+    // Keep the horizon visible for short replies. Three rows of text
+    // reach the sun and tree line, so fade the sky behind them only.
+    shade_ = Forest::Surface(container_, 0, 0, width_, 65, Forest::Night);
+    lv_obj_add_flag(shade_, LV_OBJ_FLAG_IGNORE_LAYOUT);
+    lv_obj_add_flag(shade_, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_remove_flag(shade_, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_align(shade_, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_move_to_index(shade_, 0);
+    lv_obj_set_style_bg_grad_dir(shade_, LV_GRAD_DIR_VER, 0);
+    lv_obj_set_style_bg_grad_color(shade_, lv_color_hex(0x041427), 0);
+    lv_obj_set_style_bg_main_opa(shade_, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_bg_grad_opa(shade_, LV_OPA_70, 0);
+    lv_obj_set_style_bg_grad_stop(shade_, 175, 0);
 }
 
 void MuseDisplay::SetEmotion(const char* emotion) {
@@ -189,6 +212,7 @@ void MuseDisplay::UseSubtitleArea(bool enabled) {
         lv_obj_remove_flag(subtitle_area_, LV_OBJ_FLAG_HIDDEN);
         UpdateSubtitleScroll();
     } else {
+        if (shade_) Forest::Visible(shade_, false);
         lv_anim_delete(subtitle_area_, ScrollSubtitle);
         lv_obj_add_flag(subtitle_area_, LV_OBJ_FLAG_HIDDEN);
     }
@@ -202,6 +226,7 @@ void MuseDisplay::UpdateSubtitleScroll(bool preserve) {
     lv_anim_delete(subtitle_area_,ScrollSubtitle);
     lv_obj_update_layout(subtitle_area_);
     lv_obj_scroll_to_y(subtitle_area_,previous,LV_ANIM_OFF);
+    if (shade_) Forest::Visible(shade_, lv_obj_get_height(chat_message_label_) > 52);
     const int32_t overflow = lv_obj_get_height(chat_message_label_) - SubtitleHeight;
     if (overflow <= previous) {
         return;

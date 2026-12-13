@@ -35,7 +35,7 @@ private:
     Button boot_button_;
     Button volume_up_button_;
     Button volume_down_button_;
-    SpiLcdDisplay* display_ = nullptr;
+    MuseDisplay* display_ = nullptr;
     Desktop desktop_;
     PowerManager* power_manager_;
     esp_lcd_panel_io_handle_t panel_io_ = nullptr;
