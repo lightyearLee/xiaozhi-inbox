@@ -82,7 +82,7 @@ bool Application::OpenDesktopVoiceChannel() {
     const auto elapsed = (esp_timer_get_time() - started) / 1000;
     ESP_LOGI(TAG, "Assistant connection result=%d elapsed_ms=%lld", opened, static_cast<long long>(elapsed));
     if (opened) {
-        DesktopOta::ConfirmBoot();
+        DesktopOta::ProtocolReady();
         return true;
     }
     board.SetPowerSaveMode(true);

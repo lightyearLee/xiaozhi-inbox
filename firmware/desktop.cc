@@ -604,6 +604,9 @@ void Desktop::Start(Display* display, std::function<void()> wake_display, std::f
 void Desktop::Tick(){
     std::unique_lock<std::mutex> lock(mutex_,std::try_to_lock);
     if(!lock.owns_lock())return;
+    auto& app=Application::GetInstance();
+    if (DesktopOta::BootCheckDue(lv_tick_get(),app.GetDeviceState()==kDeviceStateIdle))
+        app.Schedule([] { DesktopOta::ConfirmBoot(); });
     CheckReminders();
     const bool ringing = ringing_[0] || ringing_[1];
     StoryRadio::SetAlarm(ringing);

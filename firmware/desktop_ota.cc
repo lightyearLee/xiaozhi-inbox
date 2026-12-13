@@ -1,4 +1,5 @@
 #include "desktop_ota.h"
+#include "boot_trial.h"
 #include "ota_range.h"
 #include <wifi_station.h>
 #include <vector>
@@ -70,6 +71,7 @@ Status status;
 std::atomic<bool> installing{false};
 std::atomic<unsigned> background_sessions{0};
 esp_timer_handle_t boot_check = nullptr;
+BootTrial trial;
 
 int Revision(std::string_view version) {
     if (version.substr(0, VersionPrefix.size()) != VersionPrefix) return -1;
@@ -1040,6 +1042,10 @@ Status GetStatus() {
 void Check() {
     std::lock_guard<std::mutex> lock(mutex);
     if (status.busy) return;
+    if (trial.Pending()) {
+        status = {"新版本验证中，请稍后重试", false, false};
+        return;
+    }
     status = {"正在检查更新", false, true};
     status.phase = Phase::Checking;
     if (xTaskCreate([](void*) { CheckManifest(); vTaskDelete(nullptr); }, "ota-check", 8192, nullptr, 3, nullptr) != pdPASS)
@@ -1048,7 +1054,7 @@ void Check() {
 
 void Install() {
     std::lock_guard<std::mutex> lock(mutex);
-    if (!status.ready || status.busy ||
+    if (trial.Pending() || !status.ready || status.busy ||
         Revision(candidate.version) <= Revision(esp_app_get_description()->version)) return;
     status = {"正在连接更新源", false, true};
     status.phase = Phase::Download;
@@ -1066,20 +1072,29 @@ void StartBootCheck() {
         state != ESP_OTA_IMG_PENDING_VERIFY) return;
     const esp_timer_create_args_t args = {
         .callback = [](void*) {
+            if (!trial.Expire()) return;
             ESP_LOGE(Tag, "Updated app did not become ready; restarting into rollback");
             esp_restart();
         },
         .name = "ota-boot-check",
     };
-    if (esp_timer_create(&args, &boot_check) == ESP_OK)
-        esp_timer_start_once(boot_check, 180ULL * 1000000);
+    trial.Begin();
+    if (esp_timer_create(&args, &boot_check) != ESP_OK ||
+        esp_timer_start_once(boot_check, 180ULL * 1000000) != ESP_OK) {
+        ESP_LOGE(Tag, "Cannot start OTA trial timer");
+        esp_restart();
+    }
 }
 
+void ProtocolReady() { trial.Connected(); }
+bool BootCheckDue(uint32_t now, bool idle) { return trial.Tick(now,idle); }
+
 void ConfirmBoot() {
-    if (!boot_check) return;
+    if (!trial.Claim()) return;
     const auto err = esp_ota_mark_app_valid_cancel_rollback();
     if (err != ESP_OK) {
         ESP_LOGE(Tag, "Cannot confirm updated app: %s", esp_err_to_name(err));
+        esp_restart();
         return;
     }
     esp_timer_stop(boot_check);

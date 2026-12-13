@@ -1,5 +1,6 @@
 #include "muse_display.h"
 #include "forest_theme.h"
+#include "font_awesome_symbols.h"
 
 #include <array>
 #include <string_view>
@@ -70,14 +71,9 @@ void MuseDisplay::SetEmotion(const char* emotion) {
         else phase=Phase::Listening;
     }
     if (phase==Phase::Hidden) {
-        SpiLcdDisplay::SetEmotion(emotion);
-        DisplayLockGuard lock(this);
-        if (avatar_) {
-            Forest::Visible(avatar_,false);
-            UseSubtitleArea(false);
-        }
-        showing_avatar_=false;
-        SetPhase(phase);
+        // XZ-02 uses bitmap faces and has no emoji font. The upstream emoji
+        // renderer would assign nullptr to a label and crash on the next layout.
+        SetIcon(word=="neutral" || word.empty() ? FONT_AWESOME_AI_CHIP : FONT_AWESOME_WARNING);
         return;
     }
     const auto face=phase==Phase::Boot ? Face::Happy : SelectFace(word);

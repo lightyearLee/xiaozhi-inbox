@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <utility>
 
@@ -39,5 +40,7 @@ void Install();
 bool Installing();
 Status GetStatus();
 void StartBootCheck();
+void ProtocolReady();
+bool BootCheckDue(uint32_t now, bool idle);
 void ConfirmBoot();
 }

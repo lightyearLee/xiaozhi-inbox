@@ -141,7 +141,7 @@ void ForestClock::Build(lv_obj_t* parent) {
         lv_obj_set_y(conditions_[i], i ? 147 : 148);
         ranges_[i] = Text(clock_,x,175,108,"",Cream,&lv_font_montserrat_14);
     }
-    air_ = Text(clock_,10,197,108,"",Mint,&lv_font_montserrat_14);
+    air_ = Text(clock_,3,194,116,"",Mint,&lv_font_montserrat_20);
     wind_ = Text(clock_,122,193,106);
     month_ = Panel(root_,0,26,240,214);
     for (int col=0; col<7; ++col)
@@ -255,7 +255,10 @@ void ForestClock::Weather(const tm& date, time_t now, const DeskForecast& w) {
         Set(ranges_[i],available && !range.empty() ? range.c_str() : "--");
     }
     auto air = std::string("US AQI ") + (w.aqi<0 ? "--" : std::to_string(w.aqi));
-    if (stale(w.air_updated)) air += " !";
+    if (stale(w.air_updated)) air += "!";
+    // Keep the US scale and stale marker legible without crossing into the wind column.
+    const auto width=lv_text_get_width(air.c_str(),air.size(),&lv_font_montserrat_20,0);
+    lv_obj_set_style_text_letter_space(air_,width>116 ? -1 : 0,0);
     Set(air_,air.c_str());
     lv_obj_set_style_text_color(air_,lv_color_hex(AirColor(w.aqi)),0);
     Set(wind_,current && !w.wind.empty() ? w.wind.c_str() : "--");

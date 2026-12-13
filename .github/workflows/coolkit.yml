@@ -1,7 +1,7 @@
-name: CoolKit desktop 29 inbox and reminders
+name: CoolKit desktop 30 idle font and OTA trial
 on:
   push:
-    branches: [firmware/desktop-29]
+    branches: [firmware/desktop-30]
     paths: ['firmware/**', '.github/workflows/coolkit.yml']
 permissions:
   contents: read
@@ -25,6 +25,7 @@ jobs:
           persist-credentials: false
       - run: |
           source "$IDF_PATH/export.sh"
+          g++ -std=c++17 -Wall -Wextra -Werror firmware/tests/boot_trial.cc -o /tmp/trial && /tmp/trial
           python firmware/prepare.py upstream
           cd upstream
           idf.py -DIDF_TARGET=esp32s3 build
@@ -43,3 +44,7 @@ jobs:
         with:
           name: coolkit-desktop
           path: images/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-30-symbols
+          path: upstream/build/xiaozhi.elf
