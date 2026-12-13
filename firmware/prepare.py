@@ -15,7 +15,7 @@ generate(board / 'forest_clock.bin')
 for name in ['forest_clock.cc', 'forest_clock.h', 'forest_theme.h', 'inbox_model.h',
              'forest_inbox_ui.cc', 'forest_inbox_ui.h', 'forest_reminder_ui.cc', 'forest_reminder_ui.h',
              'system_overlay.cc', 'system_overlay.h', 'network_notice.h', 'forest_ota_ui.cc', 'forest_ota_ui.h', 'ota_range.h', 'coolkit.cc', 'desktop.h', 'desktop.cc', 'reminder_tools.cc', 'clock_digits.c',
-             'lunar_date.h', 'calendar_events.h', 'solar_term_dates.h', 'boot_trial.h', 'desktop_ota.h', 'desktop_ota.cc', 'ota_public.pem', 'story_radio.h', 'story_radio.cc', 'minimp3.h', 'muse_display.h', 'muse_display.cc', 'muse_faces.bgra', 'forest_radio_ui.cc', 'forest_radio_ui.h', 'forest_story.rgb565']:
+             'lunar_date.h', 'calendar_events.h', 'solar_term_dates.h', 'boot_trial.h', 'desktop_ota.h', 'desktop_ota.cc', 'ota_public.pem', 'radio_policy.h', 'story_radio.h', 'story_radio.cc', 'minimp3.h', 'muse_display.h', 'muse_display.cc', 'muse_faces.bgra', 'forest_radio_ui.cc', 'forest_radio_ui.h', 'forest_story.rgb565']:
     shutil.copy(src / name, board / name)
 
 for asset in ['desk_alarm.p3', 'desk_message.p3']:
@@ -66,7 +66,7 @@ with (root / 'main/CMakeLists.txt').open('a') as f:
             '    target_add_binary_data(${COMPONENT_LIB} "boards/coolkit-xz-02/forest_story.rgb565" BINARY)\n'
             'endif()\n')
 replace('main/idf_component.yml', '  espressif/esp_codec_dev:', '  espressif/esp_audio_codec: ==2.6.2\n  espressif/esp_codec_dev:')
-replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.30")')
+replace('CMakeLists.txt', 'set(PROJECT_VER "1.7.4")', 'set(PROJECT_VER "1.7.4-desktop.31")')
 # Official activation and conversation provisioning continue; a stock OTA would replace this UI.
 app = root / 'main/application.cc'
 text = app.read_text()
@@ -202,3 +202,15 @@ for prefix,check in [
         raise ValueError('Unexpected incoming dialogue callbacks')
     data = data.replace(prefix, check+'\n                    if (epoch!=conversation_epoch_) return;')
     target.write_text(data)
+
+# Use a single continuous surface for the non-WeChat conversation view.
+lcd = "main/display/lcd_display.cc"
+for theme in ("DARK_THEME", "LIGHT_THEME"):
+    kind = theme.split("_")[0]
+    for key, field, color in (("background","BACKGROUND","0x09213a"),
+                              ("text","TEXT","0xfff4d6"),
+                              ("chat_background","CHAT_BACKGROUND","0x09213a"),
+                              ("border","BORDER","0x09213a")):
+        replace(lcd, f"    .{key} = {kind}_{field}_COLOR,", f"    .{key} = lv_color_hex({color}),")
+replace(lcd, "    lv_obj_set_style_pad_all(content_, 5, 0);",
+        "    lv_obj_set_style_pad_all(content_, 5, 0);\n    lv_obj_set_style_border_width(content_, 0, 0);")

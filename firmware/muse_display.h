@@ -20,7 +20,6 @@ private:
     void SetPhase(Phase phase);
     void DrawPulse();
     std::array<lv_obj_t*,10> bars_{};
-    lv_obj_t* stage_=nullptr;
     lv_timer_t* pulse_=nullptr;
     Phase phase_=Phase::Hidden;
     unsigned beat_=0;

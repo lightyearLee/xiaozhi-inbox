@@ -3,6 +3,7 @@
 #include <wifi_station.h>
 #include "desktop_ota.h"
 #include "story_radio.h"
+#include "radio_policy.h"
 #include "application.h"
 #include "audio_codec.h"
 #include "board.h"
@@ -467,7 +468,9 @@ void Desktop::Poll() {
 
         int64_t now = esp_timer_get_time() / 1000000;
         const bool streaming = StoryRadio::Enabled();
-        const auto enough_reserve = []() { return StoryRadio::GetPlayback().reserve_ms >= 5500; };
+        const auto enough_reserve = []() { const auto playback=StoryRadio::GetPlayback();
+            return playback.state==StoryRadio::State::Playing &&
+                playback.reserve_ms>=RadioPolicy::BackgroundMs; };
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (retrigger_poll_) {
@@ -475,7 +478,7 @@ void Desktop::Poll() {
                 retrigger_poll_=false;
             }
         }
-        if (now >= next_inbox && (!streaming || enough_reserve() || now >= next_inbox + 30)) {
+        if (now >= next_inbox && (!streaming || enough_reserve())) {
             next_inbox = now + InboxIntervalSeconds;
             std::string raw;
             if ((!get(feed_url,"Inbox",raw) || !Merge(raw)) && !DesktopOta::Installing()) {

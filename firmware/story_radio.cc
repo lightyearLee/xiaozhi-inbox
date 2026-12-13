@@ -1,4 +1,6 @@
 #include "story_radio.h"
+#include "radio_policy.h"
+#include <wifi_station.h>
 #include "desktop_ota.h"
 #include "application.h"
 #include "audio_codec.h"
@@ -37,8 +39,8 @@ namespace {
 // Two live renditions listed by Radioplayer for Fun Kids Story Quest (station 1504).
 constexpr char DefaultAac[] = "https://stream.rcs.revma.com/nr16mnbmh5zuv?rp_source=1";
 constexpr char DefaultMp3[] = "https://stream.rcs.revma.com/9q1edfcmh5zuv?rp_source=1";
-constexpr size_t CacheSizes[] = {512 * 1024, 384 * 1024, 192 * 1024};
-constexpr unsigned StartMs = 2800;
+constexpr size_t CacheSizes[] = {768 * 1024, 512 * 1024, 384 * 1024, 192 * 1024};
+using RadioPolicy::StartMs;
 constexpr char Tag[] = "StoryQuest";
 std::atomic<State> state{State::Connecting};
 std::atomic<unsigned> reserve_ms{0}, audio_level{0}, progress{0};
@@ -183,9 +185,11 @@ struct Live {
     }
     bool Init(unsigned rate) {
         for (const auto size : CacheSizes) {
+            if (size>192*1024 && heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)<size+512*1024) continue;
             memory.reset(static_cast<uint8_t*>(
                 heap_caps_malloc(size + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
             if (!memory) continue;
+            ESP_LOGI(Tag, "Live cache %u KiB", unsigned(size/1024));
             queue = xStreamBufferCreateStatic(size + 1, 1, memory.get(), &storage);
             break;
         }
@@ -238,7 +242,7 @@ size_t ReceiveLive(Live& live) {
         Headers headers;
         esp_http_client_config_t config{};
         config.url = url.c_str();
-        config.timeout_ms = 4800;
+        config.timeout_ms = RadioPolicy::ReadMs;
         config.disable_auto_redirect = true;
         config.crt_bundle_attach = esp_crt_bundle_attach;
         config.event_handler = Header;
@@ -262,17 +266,16 @@ size_t ReceiveLive(Live& live) {
             ESP_LOGW(Tag, "Live source HTTP %d (%.32s)", status, headers.type.c_str());
             break;
         }
-        bool waited = false;
+        unsigned timeouts = 0, retries = 0;
         while (live.Continue()) {
-            const auto slack = reserve_ms.load();
-            esp_http_client_set_timeout_ms(raw, slack > 6500 ? 3800 : 1900);
+            if (!timeouts) retries=RadioPolicy::ReadRetries(reserve_ms.load());
             const int n = esp_http_client_read(raw, reinterpret_cast<char*>(packet), sizeof(packet));
-            if (n == -ESP_ERR_HTTP_EAGAIN && slack > 6500 && !waited) {
-                waited = true;
+            if (n == -ESP_ERR_HTTP_EAGAIN && WifiStation::GetInstance().IsConnected() &&
+                timeouts++ < retries) {
                 continue;
             }
             if (n <= 0) break;
-            waited = false;
+            timeouts = 0;
             size_t sent = 0;
             while (live.Continue() && sent < static_cast<size_t>(n)) {
                 sent += xStreamBufferSend(live.queue, packet + sent, n - sent, pdMS_TO_TICKS(50));
@@ -290,15 +293,36 @@ void NetworkLoop(void*) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         auto* live = network_job.load();
         if (!live) continue;
+        unsigned short_reads=0;
+        bool received_stream=false;
         while (live->Continue()) {
+            auto& wifi=WifiStation::GetInstance();
+            if (!wifi.IsConnected()) {
+                state=State::Reconnecting;
+                while (live->Continue() && !wifi.IsConnected())
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                short_reads=0;
+                continue;
+            }
             const DesktopOta::BackgroundNetwork use;
             if (!use) break;
             const size_t bytes = ReceiveLive(*live);
-            if (!live->Continue() || bytes < (live->aac ? 18000u : 48000u)) break;
+            if (!live->Continue()) break;
             ++live->attempts;
-            ESP_LOGW(Tag, "Live connection interrupted, %u bytes in reserve",
-                     unsigned(xStreamBufferBytesAvailable(live->queue)));
-            // Keep playing the queued audio while obtaining a new live connection.
+            const unsigned queued=xStreamBufferBytesAvailable(live->queue);
+            ESP_LOGW(Tag, "Live connection interrupted, %u bytes in reserve",queued);
+            if (bytes >= (live->aac ? 18000u : 48000u)) {
+                received_stream=true;
+                short_reads=0;
+                continue;
+            }
+            if (!wifi.IsConnected()) continue;
+            // Keep the existing AAC queue across reconnects, including brief failures.
+            ++short_reads;
+            if (short_reads >= (received_stream ? 3u : 1u) && queued < (live->aac ? 18000u : 48000u)) break;
+            if (!received_stream && short_reads>=2) break;
+            for (int tick=0; tick<5 && live->Continue() && wifi.IsConnected(); ++tick)
+                vTaskDelay(pdMS_TO_TICKS(100));
         }
         network_job = nullptr;
         live->finished = true;
@@ -308,21 +332,28 @@ void NetworkLoop(void*) {
 std::atomic<Live*> output_job{nullptr};
 
 bool WifiConnected() {
-    wifi_ap_record_t access_point{};
-    return esp_wifi_sta_get_ap_info(&access_point) == ESP_OK;
+    return WifiStation::GetInstance().IsConnected();
 }
 
 void OutputLoop(void*) {
     auto* codec = Board::GetInstance().GetAudioCodec();
     const unsigned rate = codec->output_sample_rate();
     std::vector<int16_t> samples(rate / 50); // 20 ms lets foreground audio take over promptly.
+    unsigned last_session=0;
+    int64_t previous_end=0;
+    RadioPolicy::Refill refill;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         auto* live = output_job.load();
         if (!live) continue;
-        unsigned rebuffer_ms = 160, underruns = 0;
+        if (last_session!=live->session) {
+            last_session=live->session;
+            previous_end=0;
+            refill={};
+        }
+        unsigned underruns = 0;
         bool priming = true;
-        int64_t last_gap = 0, gap_start = 0;
+        int64_t gap_start = 0;
         unsigned total_gap_ms = 0;
         int gain = 0;
         int16_t tail = 0;
@@ -337,7 +368,8 @@ void OutputLoop(void*) {
                 vTaskDelay(pdMS_TO_TICKS(20));
                 continue;
             }
-            if (priming && !live->finished && live->PcmMs() < rebuffer_ms) {
+            if (priming && !refill.Ready(live->PcmMs(),
+                    xStreamBufferBytesAvailable(live->queue)*1000/(live->aac ? 6000u : 16000u),live->finished)) {
                 vTaskDelay(pdMS_TO_TICKS(10));
                 continue;
             }
@@ -353,13 +385,13 @@ void OutputLoop(void*) {
                     continue;
                 }
                 const int64_t now = esp_timer_get_time();
-                rebuffer_ms = now - last_gap > 60000000 ? 160 : std::min(400u, rebuffer_ms + 80);
-                gap_start = last_gap = now;
+                refill.Underrun(now);
+                gap_start = now;
                 gain = 0;
                 priming = true;
                 audio_level = 0;
                 state = live->attempts ? State::Reconnecting : State::Buffering;
-                ESP_LOGW(Tag, "Live underrun %u, PCM refill %u ms", ++underruns, rebuffer_ms);
+                ESP_LOGW(Tag, "Live underrun %u, refill target %u ms", ++underruns, refill.target);
                 continue;
             }
             if (gap_start) {
@@ -380,8 +412,10 @@ void OutputLoop(void*) {
             gain = next_gain;
             tail = samples.back();
             audio_level = std::min(100u, peak * unsigned(codec->output_volume()) / 32768);
-            if (!live->heard.exchange(true))
+            if (!live->heard.exchange(true)) {
+                if (previous_end) ESP_LOGI(Tag,"Live between streams %u ms",unsigned((esp_timer_get_time()-previous_end)/1000));
                 ESP_LOGI(Tag, "Live %s playing at %u Hz", live->aac ? "AAC" : "MP3", rate);
+            }
             state = State::Playing;
             codec->OutputData(samples);
         }
@@ -396,6 +430,7 @@ void OutputLoop(void*) {
             }
         }
         if (gap_start) total_gap_ms += (esp_timer_get_time() - gap_start) / 1000;
+        if (live->heard) previous_end=esp_timer_get_time();
         if (live->heard) ESP_LOGI(Tag, "Live output gaps %u, cumulative %u ms", underruns, total_gap_ms);
         audio_level = 0;
         output_job = nullptr;
@@ -427,8 +462,8 @@ bool PlayLive(const std::string& url, unsigned session, bool aac) {
     xTaskNotifyGive(network_worker);
     xTaskNotifyGive(output_worker);
     const unsigned bytes_per_second = aac ? 6000 : 16000;
-    const auto start = esp_timer_get_time();
-    int64_t pause_since = 0;
+    auto start = esp_timer_get_time();
+    int64_t pause_since = 0, next_report=start+10000000;
     bool started = false, go_live = false;
     state = State::Connecting;
     while (live.Continue()) {
@@ -440,6 +475,11 @@ bool PlayLive(const std::string& url, unsigned session, bool aac) {
         const size_t available = xStreamBufferBytesAvailable(live.queue) + stream->buffered;
         const unsigned compressed_ms = available * 1000 / bytes_per_second;
         reserve_ms = compressed_ms + live.PcmMs();
+        if (now>=next_report) {
+            ESP_LOGI(Tag, "Live reserve %u ms, PCM %u ms, reconnects %u",
+                     reserve_ms.load(),live.PcmMs(),live.attempts.load());
+            next_report=now+10000000;
+        }
         if (!CanPlay(session)) {
             if (!pause_since) pause_since = now;
             vTaskDelay(pdMS_TO_TICKS(20));
@@ -451,6 +491,7 @@ bool PlayLive(const std::string& url, unsigned session, bool aac) {
         }
         pause_since = 0;
         if (!started) {
+            if (!WifiConnected()) start=now;
             if (available) state = State::Buffering;
             progress = std::min(100u, compressed_ms * 100 / StartMs);
             if (compressed_ms < StartMs && !live.finished && now - start < 15000000) {
@@ -465,7 +506,7 @@ bool PlayLive(const std::string& url, unsigned session, bool aac) {
             stream->buffered += xStreamBufferReceive(live.queue, stream->input + stream->buffered,
                                                      sizeof(stream->input) - stream->buffered, 0);
         }
-        const int adjustment = compressed_ms < 8500 ? 10 : compressed_ms > 16000 ? -10 : 0;
+        const int adjustment = RadioPolicy::Adjustment(compressed_ms);
         const int result = stream->Frame(rate, adjustment);
         if (result < 0) break;
         if (result == 0) {

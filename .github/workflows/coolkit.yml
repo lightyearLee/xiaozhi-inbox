@@ -1,7 +1,7 @@
-name: CoolKit desktop 30 idle font and OTA trial
+name: CoolKit desktop 31 adaptive live reserve and Muse
 on:
   push:
-    branches: [firmware/desktop-30]
+    branches: [firmware/desktop-31]
     paths: ['firmware/**', '.github/workflows/coolkit.yml']
 permissions:
   contents: read
@@ -26,6 +26,8 @@ jobs:
       - run: |
           source "$IDF_PATH/export.sh"
           g++ -std=c++17 -Wall -Wextra -Werror firmware/tests/boot_trial.cc -o /tmp/trial && /tmp/trial
+          g++ -std=c++17 -Wall -Wextra -Werror firmware/tests/radio_policy.cc -o /tmp/radio
+          /tmp/radio
           python firmware/prepare.py upstream
           cd upstream
           idf.py -DIDF_TARGET=esp32s3 build
@@ -46,5 +48,5 @@ jobs:
           path: images/
       - uses: actions/upload-artifact@v4
         with:
-          name: desktop-30-symbols
+          name: desktop-31-symbols
           path: upstream/build/xiaozhi.elf

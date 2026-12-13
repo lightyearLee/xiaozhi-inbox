@@ -79,8 +79,6 @@ void MuseDisplay::SetEmotion(const char* emotion) {
     const auto face=phase==Phase::Boot ? Face::Happy : SelectFace(word);
     DisplayLockGuard lock(this);
     if (!avatar_) {
-        stage_=Forest::Surface(content_,0,0,width_,FaceTop+FaceSize,Forest::Night);
-        lv_obj_add_flag(stage_,LV_OBJ_FLAG_IGNORE_LAYOUT);
         avatar_=lv_image_create(content_);
         lv_obj_add_flag(avatar_,LV_OBJ_FLAG_IGNORE_LAYOUT);
         lv_obj_align(avatar_,LV_ALIGN_TOP_MID,0,FaceTop);
@@ -117,7 +115,6 @@ void MuseDisplay::SetPhase(Phase phase) {
     if (!avatar_) return;
     if (phase_!=phase) beat_=0;
     phase_=phase;
-    Forest::Visible(stage_,showing_avatar_ && !previewing_ && phase!=Phase::Hidden);
     if (pulse_ && showing_avatar_ && !previewing_ && phase!=Phase::Boot && phase!=Phase::Hidden)
         lv_timer_resume(pulse_);
     else if (pulse_) lv_timer_pause(pulse_);
