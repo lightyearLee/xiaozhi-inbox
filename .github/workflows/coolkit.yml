@@ -73,7 +73,6 @@ jobs:
           (cd baseline && sha256sum --check SHA256SUMS)
           cmp baseline/partition-table.bin candidate/partition-table.bin
           python3 - <<'PY'
-          import hashlib
           import struct
           from pathlib import Path
           def models(path):
@@ -97,7 +96,7 @@ jobs:
           gh release download coolkit-ota-1.7.4-desktop.29-a7e7d4f03d076438 -p xiaozhi.bin -O base29.bin
           python3 firmware/build_ota_index.py candidate/xiaozhi.bin parts \
             --base baseline/xiaozhi.bin 3ce4a6e6d671be8649b25a32171a7af482b0295d0734161df7ee538bfe81cae5 required \
-            --base base26.bin 93e35c0aecfcf4e081962eca0d8aceb97e97b8148479ccc38caccc575fd66e75 required \
+            --base base26.bin 93e35c0aecfcf4e081962eca0d8aceb97e97b8148479ccc38caccc575fd66e75 optional \
             --base base29.bin a7e7d4f03d0764382129f3f23f55af147e607ac73b3d877972b73df819790517 optional | tee ota-meta.json
           sha=$(sha256sum candidate/xiaozhi.bin | cut -d' ' -f1)
           parts_tag=coolkit-files-${sha:0:16}

@@ -28,11 +28,16 @@ struct DisplayLockGuard { explicit DisplayLockGuard(void*) {} };
 struct LcdDisplay {
     struct { const lv_font_t* emoji_font=nullptr; } fonts_;
     int width_=240;
-    lv_obj_t* content_=lv_obj_create(lv_screen_active());
+    lv_obj_t* container_=lv_obj_create(lv_screen_active());
+    lv_obj_t* status_bar_=lv_obj_create(container_);
+    lv_obj_t* content_=lv_obj_create(container_);
     lv_obj_t* emotion_label_=lv_label_create(content_);
     lv_obj_t* preview_image_=lv_image_create(content_);
     lv_obj_t* chat_message_label_=lv_label_create(content_);
     LcdDisplay(){
+        lv_obj_set_size(container_,240,240);
+        lv_obj_set_size(status_bar_,240,22);
+        lv_obj_set_y(content_,22);
         lv_obj_set_size(content_,240,218);
         lv_obj_set_flex_flow(content_,LV_FLEX_FLOW_COLUMN);
         lv_obj_set_width(chat_message_label_,216);
@@ -56,13 +61,18 @@ struct Application {
 ''')
     (wd/'idle.cc').write_text('''#include "muse_display.h"
 #include "application.h"
+#include "forest_clock.h"
 #include <cstdio>
 #include <cassert>
 ''' + methods + r'''
+uint8_t landscapes[250880] asm("_desktop_pixels");
 uint8_t muse[345600] asm("_binary_muse_faces_bgra_start");
 int main(){
     auto *f=fopen("muse_faces.bgra","rb");
     assert(f && fread(muse,1,sizeof(muse),f)==sizeof(muse));
+    fclose(f);
+    f=fopen("forest_clock.bin","rb");
+    assert(f && fread(landscapes,1,sizeof(landscapes),f)==sizeof(landscapes));
     fclose(f);
     lv_init();
     auto* disp=lv_display_create(240,240);
@@ -71,6 +81,9 @@ int main(){
     lv_display_set_buffers(disp,chunk,nullptr,sizeof(chunk),LV_DISPLAY_RENDER_MODE_PARTIAL);
     lv_display_set_flush_cb(disp,[](lv_display_t* d,const lv_area_t*,uint8_t*){lv_display_flush_ready(d);});
     MuseDisplay view;
+    ForestClock clock;
+    clock.Build(lv_screen_active());
+    view.AttachForest(clock);
     auto step=[&](DeviceState state,const char* text) {
         Application::GetInstance().state=state;
         view.SetEmotion(text);
@@ -102,5 +115,7 @@ int main(){
 ''')
     flags=['-I'+str(p) for p in (wd,board,host,host/'lvgl',host/'fonts/include')]+['-DLV_CONF_INCLUDE_SIMPLE']
     sp.run([os.environ.get('CC','cc'),'-std=gnu11',*flags,'-c',host/'fonts/src/font_awesome_30_4.c','-o',wd/'icons.o'],check=True)
-    sp.run([os.environ.get('CXX','c++'),'-std=c++17',*flags,wd/'idle.cc',board/'muse_display.cc',wd/'icons.o',host/'lv.a','-o',wd/'idle'],check=True)
+    sp.run([os.environ.get('CC','cc'),'-std=gnu11',*flags,'-c',board/'clock_digits.c','-o',wd/'digits.o'],check=True)
+    sp.run([os.environ.get('CXX','c++'),'-std=c++17',*flags,wd/'idle.cc',board/'muse_display.cc',
+            board/'forest_clock.cc',wd/'digits.o',wd/'icons.o',host/'lv.a','-o',wd/'idle'],check=True)
     sys.exit(sp.run([wd/'idle'],cwd=board).returncode)
